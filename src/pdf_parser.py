@@ -1,9 +1,17 @@
+import base64
+import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Dict, Optional
 
+import httpx
+
 logger = logging.getLogger(__name__)
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 
 def _extract_text_native(pdf_path: Path) -> str:
@@ -54,14 +62,88 @@ def _clean_value(val: Optional[str], max_len: int = 200) -> Optional[str]:
 
 
 def _looks_like_garbage(val: Optional[str]) -> bool:
-    """Detect noisy OCR hallucinations like 'r MO MERİ Kİ EA e e e ek ir 4 ea ye'."""
+    """Detect noisy OCR hallucinations like 'r MO MERİ Kİ EA...' or 'LAçki$Says:ı,,*(«'."""
     if not val:
         return True
+    # Excess symbols indicate OCR garbled table borders/text
+    if re.search(r"[$«»*<>{}\[\]~`^\\]{1,}", val):
+        return True
     tokens = val.split()
-    if len(tokens) < 3:
-        return False
-    short_tokens = sum(1 for t in tokens if len(t) <= 2)
-    return (short_tokens / len(tokens)) >= 0.55
+    if len(tokens) >= 3:
+        short_tokens = sum(1 for t in tokens if len(t) <= 2)
+        if (short_tokens / len(tokens)) >= 0.55:
+            return True
+    return False
+
+
+def _extract_with_gemini_vision(page) -> Dict[str, Optional[str]]:
+    """
+    Optional fallback using Gemini Vision REST API (free tier friendly).
+    Only runs when GEMINI_API_KEY is configured and Tesseract failed/produced garbage.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return {}
+
+    try:
+        pix = page.get_pixmap(dpi=150)
+        img_b64 = base64.b64encode(pix.tobytes("jpeg")).decode("ascii")
+
+        prompt = (
+            "Bu bir İŞKUR Kurumdışı Kamu İşçi Alım İlanı (EK-1) sayfasıdır. "
+            "Sadece aşağıdaki 3 alanı oku ve SADECE geçerli JSON döndür (ek açıklama yazma):\n"
+            '{"meslek_adi": "...", "acik_is_sayisi": "...", "basvuru_tarihleri": "..."}\n'
+            "Bir alan sayfada yoksa null yaz."
+        )
+        url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0,
+                "responseMimeType": "application/json",
+            },
+        }
+        with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            resp = client.post(url, params={"key": api_key}, json=payload)
+        if resp.status_code != 200:
+            logger.warning("Gemini Vision HTTP %s: %s", resp.status_code, resp.text[:200])
+            return {}
+
+        data = resp.json()
+        raw_text = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        if not raw_text:
+            return {}
+
+        # Strip optional markdown code fences
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(raw_text)
+        out: Dict[str, Optional[str]] = {}
+        for key in ("meslek_adi", "acik_is_sayisi", "basvuru_tarihleri"):
+            v = parsed.get(key)
+            if v is None or str(v).strip().lower() in ("", "null", "none"):
+                out[key] = None
+            else:
+                out[key] = _clean_value(str(v), max_len=500 if key == "meslek_adi" else 120)
+        if out.get("basvuru_tarihleri") and not _is_valid_date_text(out["basvuru_tarihleri"]):
+            out["basvuru_tarihleri"] = None
+        logger.info("Gemini Vision ile okundu: %s", out)
+        return out
+    except Exception as exc:
+        logger.warning("Gemini Vision fallback hatası: %s", exc)
+        return {}
 
 
 TURKISH_MONTHS_RE = re.compile(
@@ -186,6 +268,19 @@ def extract_ilan_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
 
                     if _looks_like_garbage(fields.get("meslek_adi")):
                         fields["meslek_adi"] = None
+
+                    # Optional Gemini Vision fallback when OCR still missed or garbled fields
+                    if not fields.get("meslek_adi") or not fields.get("acik_is_sayisi") or not fields.get("basvuru_tarihleri"):
+                        if os.getenv("GEMINI_API_KEY", "").strip():
+                            logger.info(
+                                "OCR eksik/bozuk kaldı, Gemini Vision fallback deneniyor: %s (sayfa %d)",
+                                path.name,
+                                page_idx + 1,
+                            )
+                            g_fields = _extract_with_gemini_vision(page)
+                            for k, v in g_fields.items():
+                                if v and not fields.get(k):
+                                    fields[k] = v
 
                 if any(fields.values()):
                     page_results.append(fields)
