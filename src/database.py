@@ -44,6 +44,9 @@ class Ilan(Base):
     telegram_gonderildi: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false", index=True
     )
+    gemini_temizlendi: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false", index=True
+    )
     olusturulma_zamani: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -140,6 +143,11 @@ def init_db() -> None:
         conn.execute(text("ALTER TABLE ilanlar ALTER COLUMN meslek_adi TYPE VARCHAR(500);"))
         conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS acik_is_sayisi VARCHAR(50);"))
         conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS basvuru_tarihleri VARCHAR(120);"))
+        conn.execute(
+            text(
+                "ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS gemini_temizlendi BOOLEAN NOT NULL DEFAULT FALSE;"
+            )
+        )
     logger.info("Veritabanı tabloları hazır.")
 
 

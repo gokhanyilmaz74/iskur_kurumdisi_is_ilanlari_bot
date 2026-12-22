@@ -230,6 +230,14 @@ def run_check_cycle() -> None:
     else:
         logger.warning("Telegram ayarları eksik; bildirim gönderimi atlandı.")
 
+    # Auto-standardize any records not yet cleaned by Gemini
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        try:
+            from src.cleanup_db import run_cleanup
+            run_cleanup(batch_size=25, dry_run=False)
+        except Exception as exc:
+            logger.warning("Otomatik Gemini temizleme sırasında hata: %s", exc)
+
     elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
     logger.info(
         "=== Döngü Tamamlandı | Süre: %.1f sn | Bulunan: %d | Yeni: %d | Gönderilen: %d | Hata: %d ===",

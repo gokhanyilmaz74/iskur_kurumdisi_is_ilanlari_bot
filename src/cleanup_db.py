@@ -81,19 +81,14 @@ def _norm(val) -> str | None:
     return s if s and s.lower() != "null" else None
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="DB'deki meslek/sayı/tarih alanlarını Gemini ile standartlaştır.")
-    parser.add_argument("--dry-run", action="store_true", help="DB'ye yazmadan sadece değişiklikleri göster.")
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="Paket boyutu (varsayılan: 25).")
-    args = parser.parse_args()
-
+def run_cleanup(batch_size: int = BATCH_SIZE, dry_run: bool = False) -> int:
+    """Standardize uncleaned DB records in batches using Gemini and mark them as cleaned."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        logger.error("GEMINI_API_KEY tanımlı değil! İşlem durduruldu.")
-        sys.exit(1)
+        logger.warning("GEMINI_API_KEY tanımlı değil; Gemini temizleme atlandı.")
+        return 0
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
-    init_db()
     updated_count = 0
 
     with get_session() as session:
@@ -101,22 +96,33 @@ def main() -> None:
             session.execute(
                 select(Ilan)
                 .where(
+                    Ilan.gemini_temizlendi.is_(False),
                     or_(
                         Ilan.meslek_adi.is_not(None),
                         Ilan.acik_is_sayisi.is_not(None),
                         Ilan.basvuru_tarihleri.is_not(None),
-                    )
+                    ),
                 )
                 .order_by(Ilan.id.asc())
             )
             .scalars()
             .all()
         )
-        by_id = {r.id: r for r in rows}
-        logger.info("Kontrol edilecek toplam kayıt: %d (paket boyutu: %d, dry_run=%s)", len(rows), args.batch_size, args.dry_run)
+        if not rows:
+            logger.info("Gemini temizleme bekleyen kayıt yok.")
+            return 0
 
-        for i in range(0, len(rows), args.batch_size):
-            chunk = rows[i : i + args.batch_size]
+        by_id = {r.id: r for r in rows}
+        total_batches = (len(rows) + batch_size - 1) // batch_size
+        logger.info(
+            "Kontrol edilecek toplam kayıt: %d (paket boyutu: %d, dry_run=%s)",
+            len(rows),
+            batch_size,
+            dry_run,
+        )
+
+        for i in range(0, len(rows), batch_size):
+            chunk = rows[i : i + batch_size]
             batch_items = [
                 {
                     "id": r.id,
@@ -126,18 +132,29 @@ def main() -> None:
                 }
                 for r in chunk
             ]
-            logger.info("Paket %d/%d Gemini'ye gönderiliyor (%d kayıt)...", (i // args.batch_size) + 1, (len(rows) + args.batch_size - 1) // args.batch_size, len(chunk))
+            logger.info(
+                "Paket %d/%d Gemini'ye gönderiliyor (%d kayıt)...",
+                (i // batch_size) + 1,
+                total_batches,
+                len(chunk),
+            )
             try:
                 cleaned = _call_gemini_batch(api_key, model, batch_items)
             except Exception as exc:
                 logger.warning("Paket hatası: %s", exc)
                 continue
 
+            if not cleaned:
+                # Keep gemini_temizlendi=False so it retries in the next cycle
+                continue
+
+            returned_ids = set()
             for item in cleaned:
                 row_id = item.get("id")
                 ilan = by_id.get(row_id)
                 if not ilan:
                     continue
+                returned_ids.add(row_id)
 
                 new_meslek = _norm(item.get("meslek_adi"))
                 new_sayi = _norm(item.get("acik_is_sayisi"))
@@ -158,21 +175,33 @@ def main() -> None:
                 if new_tarih != ilan.basvuru_tarihleri:
                     diffs.append(f"tarih: {ilan.basvuru_tarihleri!r} -> {new_tarih!r}")
 
-                if not diffs:
-                    continue
+                if diffs:
+                    logger.info("id=%s (%s) | %s", ilan.id, ilan.il, " ; ".join(diffs))
+                    updated_count += 1
+                    if not dry_run:
+                        ilan.meslek_adi = new_meslek
+                        ilan.acik_is_sayisi = new_sayi
+                        ilan.basvuru_tarihleri = new_tarih
 
-                logger.info("id=%s (%s) | %s", ilan.id, ilan.il, " ; ".join(diffs))
-                updated_count += 1
-                if not args.dry_run:
-                    ilan.meslek_adi = new_meslek
-                    ilan.acik_is_sayisi = new_sayi
-                    ilan.basvuru_tarihleri = new_tarih
+                if not dry_run:
+                    ilan.gemini_temizlendi = True
 
-            if not args.dry_run:
+            if not dry_run:
                 session.commit()
             time.sleep(1.5)
 
-    logger.info("Tamamlandı | Değişen kayıt: %d (dry_run=%s)", updated_count, args.dry_run)
+    logger.info("Tamamlandı | Değişen kayıt: %d (dry_run=%s)", updated_count, dry_run)
+    return updated_count
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="DB'deki meslek/sayı/tarih alanlarını Gemini ile standartlaştır.")
+    parser.add_argument("--dry-run", action="store_true", help="DB'ye yazmadan sadece değişiklikleri göster.")
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help="Paket boyutu (varsayılan: 25).")
+    args = parser.parse_args()
+
+    init_db()
+    run_cleanup(batch_size=args.batch_size, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
