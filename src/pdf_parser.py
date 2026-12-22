@@ -233,14 +233,31 @@ def extract_ilan_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
         from PIL import Image, ImageOps
 
         page_results = []
+        has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
         with fitz.open(str(path)) as doc:
             for page_idx, page in enumerate(doc[:5]):  # Support up to 5 forms in one PDF
-                native_text = (page.get_text("text") or "").strip()
-                fields = parse_fields_from_text(native_text) if len(native_text) >= 40 else empty.copy()
+                fields = empty.copy()
 
+                # Priority 1: Gemini Vision (when GEMINI_API_KEY is configured)
+                if has_gemini:
+                    logger.info("Gemini Vision ile okunuyor: %s (sayfa %d)", path.name, page_idx + 1)
+                    g_fields = _extract_with_gemini_vision(page)
+                    for k, v in g_fields.items():
+                        if v:
+                            fields[k] = v
+
+                # Priority 2: Native PDF text (if Gemini was skipped or missed fields)
+                if not all(fields.values()):
+                    native_text = (page.get_text("text") or "").strip()
+                    if len(native_text) >= 40:
+                        n_fields = parse_fields_from_text(native_text)
+                        for k, v in n_fields.items():
+                            if v and not fields.get(k):
+                                fields[k] = v
+
+                # Priority 3: Local Tesseract OCR fallback (if still missing/empty)
                 if not any(fields.values()):
-                    logger.info("Sayfa %d taranmış görünüyor, OCR uygulanıyor: %s", page_idx + 1, path.name)
-                    # Try multiple (dpi, psm, use_autocontrast) passes until all fields are cleanly read
+                    logger.info("Sayfa %d için lokal Tesseract OCR uygulanıyor: %s", page_idx + 1, path.name)
                     strategies = [
                         (200, 6, False),
                         (300, 6, False),
@@ -268,19 +285,6 @@ def extract_ilan_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
 
                     if _looks_like_garbage(fields.get("meslek_adi")):
                         fields["meslek_adi"] = None
-
-                    # Optional Gemini Vision fallback when OCR still missed or garbled fields
-                    if not fields.get("meslek_adi") or not fields.get("acik_is_sayisi") or not fields.get("basvuru_tarihleri"):
-                        if os.getenv("GEMINI_API_KEY", "").strip():
-                            logger.info(
-                                "OCR eksik/bozuk kaldı, Gemini Vision fallback deneniyor: %s (sayfa %d)",
-                                path.name,
-                                page_idx + 1,
-                            )
-                            g_fields = _extract_with_gemini_vision(page)
-                            for k, v in g_fields.items():
-                                if v and not fields.get(k):
-                                    fields[k] = v
 
                 if any(fields.values()):
                     page_results.append(fields)
