@@ -1,0 +1,19 @@
+# Secrets / environment
+.env
+
+# Downloaded PDFs
+downloads/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
