@@ -6,6 +6,7 @@ import threading
 import time
 from collections import Counter
 from datetime import date, datetime
+from types import SimpleNamespace
 from typing import List, Optional
 
 import httpx
@@ -17,6 +18,19 @@ from src.notifier import TELEGRAM_API_BASE, TelegramNotifier
 from src.scraper import slugify_tr
 
 logger = logging.getLogger(__name__)
+
+
+def _fetch_active_ilanlar_from_api(api_base_url: str, city_query: Optional[str] = None) -> List[SimpleNamespace]:
+    """Fetch active announcements from the FastAPI server."""
+    url = f"{api_base_url.rstrip('/')}/ilanlar"
+    params = {"aktif_sadece": "true", "limit": 500}
+    if city_query:
+        params["il"] = city_query
+    with httpx.Client(timeout=httpx.Timeout(15.0, connect=10.0)) as client:
+        resp = client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+    return [SimpleNamespace(**item) for item in data]
 
 
 def _parse_deadline_date(raw: Optional[str]) -> Optional[date]:
@@ -44,7 +58,14 @@ def _is_active(ilan: Ilan, today: date) -> bool:
     return deadline >= today
 
 
-def _get_active_ilanlar(city_query: Optional[str] = None) -> List[Ilan]:
+def _get_active_ilanlar(city_query: Optional[str] = None) -> List:
+    api_base_url = os.getenv("API_BASE_URL", "").strip()
+    if api_base_url:
+        try:
+            return _fetch_active_ilanlar_from_api(api_base_url, city_query=city_query)
+        except Exception as exc:
+            logger.warning("API üzerinden ilanlar çekilemedi (%s): %s — DB'ye düşülüyor.", api_base_url, exc)
+
     today = date.today()
     target_slug = slugify_tr(city_query, max_len=40) if city_query else None
 
