@@ -1,0 +1,125 @@
+from collections import Counter
+from datetime import date, datetime
+from typing import List, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from src.bot_commands import _is_active
+from src.database import Ilan, Log, SessionLocal, init_db
+from src.scraper import slugify_tr
+
+app = FastAPI(
+    title="İŞKUR Kurumdışı Kamu İşçi Alım İlanları API",
+    version="1.0.0",
+    description="Saatlik tarama ile PostgreSQL'e kaydedilen İŞKUR ilanlarını sunan REST API.",
+)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+class IlanOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    il: str
+    ilce: Optional[str] = None
+    kurum_adi: Optional[str] = None
+    baslik: str
+    yayin_tarihi: Optional[str] = None
+    son_basvuru_tarihi: Optional[str] = None
+    meslek_adi: Optional[str] = None
+    acik_is_sayisi: Optional[str] = None
+    basvuru_tarihleri: Optional[str] = None
+    pdf_url: str
+    telegram_gonderildi: bool
+    olusturulma_zamani: datetime
+
+
+class IlOzet(BaseModel):
+    il: str
+    ilan_sayisi: int
+
+
+class LogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    seviye: str
+    modul: str
+    il: Optional[str] = None
+    url: Optional[str] = None
+    hata_mesaji: str
+    olusturulma_zamani: datetime
+
+
+@app.get("/health", tags=["Sistem"])
+def health_check(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {"status": "ok"}
+
+
+@app.get("/iller", response_model=List[IlOzet], tags=["İlanlar"])
+def list_iller(
+    aktif_sadece: bool = Query(True, description="Sadece günü geçmemiş ilanları say"),
+    db: Session = Depends(get_db),
+):
+    today = date.today()
+    rows = list(db.execute(select(Ilan)).scalars().all())
+    if aktif_sadece:
+        rows = [r for r in rows if _is_active(r, today)]
+    counts = Counter(r.il for r in rows)
+    return [
+        IlOzet(il=il_name, ilan_sayisi=cnt)
+        for il_name, cnt in sorted(counts.items(), key=lambda x: x[0])
+    ]
+
+
+@app.get("/ilanlar", response_model=List[IlanOut], tags=["İlanlar"])
+def list_ilanlar(
+    il: Optional[str] = Query(None, description="İl adı filtresi (ör. adana, bartın)"),
+    aktif_sadece: bool = Query(True, description="Sadece günü geçmemiş ilanları getir"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    today = date.today()
+    rows = list(db.execute(select(Ilan).order_by(Ilan.id.desc())).scalars().all())
+
+    if aktif_sadece:
+        rows = [r for r in rows if _is_active(r, today)]
+    if il:
+        target_slug = slugify_tr(il, max_len=40)
+        rows = [r for r in rows if slugify_tr(r.il, max_len=40) == target_slug]
+
+    return rows[offset : offset + limit]
+
+
+@app.get("/ilanlar/{ilan_id}", response_model=IlanOut, tags=["İlanlar"])
+def get_ilan(ilan_id: int, db: Session = Depends(get_db)):
+    ilan = db.get(Ilan, ilan_id)
+    if not ilan:
+        raise HTTPException(status_code=404, detail="İlan bulunamadı")
+    return ilan
+
+
+@app.get("/loglar", response_model=List[LogOut], tags=["Sistem"])
+def list_loglar(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    stmt = select(Log).order_by(Log.id.desc()).limit(limit)
+    return list(db.execute(stmt).scalars().all())
