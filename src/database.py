@@ -35,7 +35,7 @@ class Ilan(Base):
     baslik: Mapped[str] = mapped_column(Text, nullable=False)
     yayin_tarihi: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     son_basvuru_tarihi: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
-    meslek_adi: Mapped[Optional[str]] = mapped_column(String(250), nullable=True)
+    meslek_adi: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     acik_is_sayisi: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     basvuru_tarihleri: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     pdf_url: Mapped[str] = mapped_column(Text, nullable=False)
@@ -136,7 +136,8 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     # Lightweight migration for existing databases
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS meslek_adi VARCHAR(250);"))
+        conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS meslek_adi VARCHAR(500);"))
+        conn.execute(text("ALTER TABLE ilanlar ALTER COLUMN meslek_adi TYPE VARCHAR(500);"))
         conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS acik_is_sayisi VARCHAR(50);"))
         conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS basvuru_tarihleri VARCHAR(120);"))
     logger.info("Veritabanı tabloları hazır.")

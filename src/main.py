@@ -17,6 +17,7 @@ from src.database import (
     log_error,
     mark_telegram_sent,
 )
+from src.bot_commands import TelegramCommandListener
 from src.notifier import TelegramNotifier
 from src.pdf_parser import extract_ilan_details
 from src.scraper import IskurScraper, WafBlockedError, polite_sleep
@@ -29,6 +30,8 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
     stream=sys.stdout,
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("iskur_bot")
 
 
@@ -247,6 +250,12 @@ def main() -> None:
         "yes",
     )
     interval_minutes = int(os.getenv("CHECK_INTERVAL_MINUTES", "60"))
+
+    # Start interactive Telegram command listener (/start, /iller, /il <sehir>) in normal mode
+    cmd_listener = None
+    if not run_only_once:
+        cmd_listener = TelegramCommandListener()
+        cmd_listener.start()
 
     # Run immediately on startup
     run_check_cycle()

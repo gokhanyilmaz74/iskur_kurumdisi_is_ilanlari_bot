@@ -45,7 +45,7 @@ class TelegramNotifier:
             lines.append(f"💼 <b>Meslek Adı:</b> {meslek}")
             lines.append(f"👥 <b>Açık İş Sayısı:</b> {acik_is}")
             lines.append(f"🗓 <b>Başvuru Tarihleri:</b> {basvuru_tarih}")
-        lines.append(f"🔗 <b>Kaynak:</b> <a href=\"{url}\">PDF Bağlantısı</a>")
+        lines.append(f"🔗 <b>Kaynak:</b> <a href=\"{url}\">İŞKUR İlan Bağlantısı</a>")
 
         return "\n".join(lines)
 

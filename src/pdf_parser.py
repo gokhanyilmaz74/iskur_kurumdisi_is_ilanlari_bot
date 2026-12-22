@@ -64,6 +64,25 @@ def _looks_like_garbage(val: Optional[str]) -> bool:
     return (short_tokens / len(tokens)) >= 0.55
 
 
+TURKISH_MONTHS_RE = re.compile(
+    r"\b(?:ocak|[şs]ubat|mart|nisan|may[ıi]s|haziran|temmuz|a[ğg]ustos|eyl[üu]l|ekim|kas[ıi]m|aral[ıi]k)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_date_text(val: Optional[str]) -> bool:
+    """Ensure basvuru_tarihleri actually contains a date (not body prose)."""
+    if not val:
+        return False
+    # Reject sentences with too many alphabetic words (e.g. "nde 18 yaşını bitirmiş...")
+    has_year = bool(re.search(r"\b20\d{2}\b", val))
+    has_month = bool(TURKISH_MONTHS_RE.search(val))
+    has_numeric_date = bool(re.search(r"\d{1,2}\s*[./\-,\s]\s*\d{1,2}\s*[./\-,\s]\s*20\d{2}", val))
+    if not (has_numeric_date or (has_year and (has_month or re.search(r"\d{1,2}", val)))):
+        return False
+    return True
+
+
 def parse_fields_from_text(text: str) -> Dict[str, Optional[str]]:
     """
     Extract Meslek Adı, Açık İş Sayısı, and Başvuru Tarihleri from EK-1 form text.
@@ -77,26 +96,26 @@ def parse_fields_from_text(text: str) -> Dict[str, Optional[str]]:
     if not text:
         return result
 
-    # 1. Meslek Adı (allow space or hyphen between Meslek and Adı; stop before pipe / Açık İş)
+    # 1. Meslek Adı (also supports Meslek/Ünvan, Kadro/Pozisyon, and standalone "Meslek:")
     m_meslek = re.search(
-        r"Mes[l1İi]ek[\s\-]+Ad[ıiİI1l]?\s*[:;|.\-]?\s*(.+?)(?=\s*\||\s+[iIl]?\s*A[çc][ıiİI1l]k|\s+Niteli[ğg]|\n|$)",
+        r"(?:Mes[l1İi]ek(?:\s*/\s*[ÜUu]nvan|[\s\-]+Ad[ıiİI1l]?)?|Kadro\s*/\s*Pozisyon|Pozisyon)\s*[:;|.\-]+\s*(.+?)(?=\s*\||\s*[lL|]?\s*A[çc][ıiİI1l]?k|\s+Niteli[ğg]|\s+\$|\n|$)",
         text,
         re.IGNORECASE,
     )
     if m_meslek:
-        result["meslek_adi"] = _clean_value(m_meslek.group(1), max_len=250)
+        result["meslek_adi"] = _clean_value(m_meslek.group(1), max_len=500)
 
-    # 2. Açık İş Sayısı (tolerate missing spaces like "AçıkİşSayıs: 1" or OCR glitches)
+    # 2. Açık İş Sayısı (tolerate missing spaces like "AçıkİşSayıs: 1" or OCR "ı/l/I" -> "1")
     m_sayi = re.search(
-        r"A[çc][ıiİI1l]k[\s\-]*[İIiı1l][şs][\s\-]*Say[ıiİI1l]s[ıiİI1l]?[:;|.\-zZ\s]*(\d{1,5}|[lIi])(?=\s|\*|$|\D)",
+        r"A[çc][ıiİI1l]k[\s\-]*[İIiı1l][şs][\s\-]*Say[ıiİI1l]s[ıiİI1l]?[:;|.\-zZ\s<]*(\d{1,5}|[lIiı])(?=\s|\*|$|\D)",
         text,
         re.IGNORECASE,
     )
     if m_sayi:
         raw_num = m_sayi.group(1).strip()
-        result["acik_is_sayisi"] = "1" if raw_num in ("l", "I", "i") else raw_num
+        result["acik_is_sayisi"] = "1" if raw_num in ("l", "I", "i", "ı") else raw_num
 
-    # 3. Başvuru Tarihleri / Tarihi
+    # 3. Başvuru Tarihleri / Tarihi (only accept values that actually contain a date)
     m_tarih = re.search(
         r"Ba[şs]vuru\s+Tarih(?:leri|i)?\s*[:;|.\-]?\s*([^\n]+)",
         text,
@@ -104,7 +123,7 @@ def parse_fields_from_text(text: str) -> Dict[str, Optional[str]]:
     )
     if m_tarih:
         raw_date = _clean_value(m_tarih.group(1), max_len=120)
-        if raw_date:
+        if raw_date and _is_valid_date_text(raw_date):
             # Greedy match to preserve date ranges like "22.12.2026-28.12.2026"
             m_year = re.search(r"(.+\b20\d{2}\b)", raw_date)
             result["basvuru_tarihleri"] = m_year.group(1).strip() if m_year else raw_date
@@ -199,7 +218,7 @@ def extract_ilan_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
                 lines.append(line)
 
             final = {
-                "meslek_adi": "\n".join(lines)[:250],
+                "meslek_adi": "\n".join(lines)[:500],
                 "acik_is_sayisi": str(total_open) if has_numeric_open else None,
                 "basvuru_tarihleri": first_date,
             }
