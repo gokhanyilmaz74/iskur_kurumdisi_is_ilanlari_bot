@@ -45,7 +45,9 @@ Kayıtlar:
 """
 
 
-def _call_gemini_batch(api_key: str, model: str, batch_items: List[dict]) -> List[dict]:
+def _call_gemini_batch(
+    api_key: str, model: str, batch_items: List[dict], max_retries: int = 3
+) -> List[dict]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     prompt = PROMPT_TEMPLATE + json.dumps(batch_items, ensure_ascii=False)
     payload = {
@@ -55,23 +57,37 @@ def _call_gemini_batch(api_key: str, model: str, batch_items: List[dict]) -> Lis
             "responseMimeType": "application/json",
         },
     }
-    with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
-        resp = client.post(url, params={"key": api_key}, json=payload)
-    if resp.status_code != 200:
-        logger.warning("Gemini HTTP %s: %s", resp.status_code, resp.text[:300])
+    for attempt in range(1, max_retries + 1):
+        with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+            resp = client.post(url, params={"key": api_key}, json=payload)
+        if resp.status_code == 200:
+            data = resp.json()
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if not text:
+                return []
+            result = json.loads(text)
+            return result if isinstance(result, list) else []
+
+        logger.warning(
+            "Gemini HTTP %s (deneme %d/%d, %d kayıt): %s",
+            resp.status_code,
+            attempt,
+            max_retries,
+            len(batch_items),
+            resp.text[:200],
+        )
+        if resp.status_code in (429, 503) and attempt < max_retries:
+            wait_sec = 3 * attempt
+            time.sleep(wait_sec)
+            continue
         return []
-    data = resp.json()
-    text = (
-        data.get("candidates", [{}])[0]
-        .get("content", {})
-        .get("parts", [{}])[0]
-        .get("text", "")
-        .strip()
-    )
-    if not text:
-        return []
-    result = json.loads(text)
-    return result if isinstance(result, list) else []
+    return []
 
 
 def _norm(val) -> str | None:
@@ -121,8 +137,12 @@ def run_cleanup(batch_size: int = BATCH_SIZE, dry_run: bool = False) -> int:
             dry_run,
         )
 
-        for i in range(0, len(rows), batch_size):
-            chunk = rows[i : i + batch_size]
+        idx = 0
+        current_size = batch_size
+        batch_no = 0
+        while idx < len(rows):
+            chunk = rows[idx : idx + current_size]
+            batch_no += 1
             batch_items = [
                 {
                     "id": r.id,
@@ -133,20 +153,36 @@ def run_cleanup(batch_size: int = BATCH_SIZE, dry_run: bool = False) -> int:
                 for r in chunk
             ]
             logger.info(
-                "Paket %d/%d Gemini'ye gönderiliyor (%d kayıt)...",
-                (i // batch_size) + 1,
-                total_batches,
+                "Paket %d Gemini'ye gönderiliyor (%d kayıt, kalan: %d)...",
+                batch_no,
                 len(chunk),
+                len(rows) - idx,
             )
             try:
-                cleaned = _call_gemini_batch(api_key, model, batch_items)
+                cleaned = _call_gemini_batch(api_key, model, batch_items, max_retries=3)
             except Exception as exc:
                 logger.warning("Paket hatası: %s", exc)
-                continue
+                cleaned = []
 
             if not cleaned:
-                # Keep gemini_temizlendi=False so it retries in the next cycle
+                # Shrink batch size on failure (25 -> 12 -> 6 -> 5) and retry same slice
+                if current_size > 5:
+                    new_size = max(5, current_size // 2)
+                    logger.warning(
+                        "Paket başarısız oldu, paket boyutu küçültülüyor: %d -> %d",
+                        current_size,
+                        new_size,
+                    )
+                    current_size = new_size
+                    time.sleep(2.0)
+                    continue
+                # Already at minimum batch size (5); advance so we don't loop forever
+                logger.warning("Minimum paket boyutunda (5) da hata alındı; bu dilim sonraki döngüye bırakılıyor.")
+                idx += len(chunk)
+                time.sleep(2.0)
                 continue
+
+            idx += len(chunk)
 
             returned_ids = set()
             for item in cleaned:
