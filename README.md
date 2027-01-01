@@ -62,23 +62,6 @@ docker compose up -d --build
 docker compose logs -f api app
 ```
 
-### Mevcut `./downloads` Klasöründen `downloads_data` Volume'una Taşıma (Yükseltme)
-Önceki sürümlerde `./downloads:/app/downloads` bind mount kullanıyorsanız, mevcut PDF'leri yeni `downloads_data` Docker named volume'una kopyalamak için şu adımları izleyin:
-
-```bash
-# 1. Konteynerleri ve downloads_data volume'unu oluşturun (henüz başlatmadan)
-docker compose create app
-
-# 2. Mevcut ./downloads/* içeriğini volume içine kopyalayın
-docker compose cp ./downloads/. app:/app/downloads/
-
-# 3. Dosya sahipliğini non-root appuser (UID 1000) olarak güncelleyin
-docker compose run --rm --no-deps --user root app chown -R 1000:1000 /app/downloads
-
-# 4. Servisleri başlatın
-docker compose up -d
-```
-
 ### Tek Seferlik Yardımcı ve Test Komutları
 ```bash
 # DB alanlarını Gemini ile standartlaştır (önizleme / uygula)
