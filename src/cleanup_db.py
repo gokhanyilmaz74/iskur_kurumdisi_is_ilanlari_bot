@@ -29,6 +29,7 @@ Her kayıt için şu kurallarla alanları standartlaştır:
    - Varsa OCR/yazım hatalarını Türkçe bağlama göre düzelt (ör. "Makna Mühendisi" -> "Makine Mühendisi", "Midmar" -> "Mimar").
    - Başındaki/sonundaki gereksiz sayısal meslek kodlarını ve bozuk önekleri temizle (ör. "3257.05--iİş Sağlığı ve Güvenliği" -> "İş Sağlığı ve Güvenliği").
    - Birden fazla pozisyon varsa "• Meslek — Sayı kişi" biçimini koru, sadece yazımları temizle.
+   - Memur kadrolarında parantez içinde KPSS puan bilgisi varsa (ör. "(P3 / 70)", "(P93 / 70)", "(KPSSP48 / 80)") silme, aynen koru.
    - Tamamen anlamsız veya meslek olmayan çöp metinse `null` döndür.
 2. `acik_is_sayisi`:
    - Sadece rakamsal değer döndür (ör. "1", "12"). OCR'dan "ı", "l", "I" gelmişse "1" yap.
