@@ -4,9 +4,9 @@ SQLAlchemy==2.0.36
 psycopg2-binary==2.9.10
 APScheduler==3.10.4
 tenacity==9.0.0
-python-dotenv==1.0.1
+python-dotenv==1.2.5
 pymupdf==1.24.14
 pytesseract==0.3.13
-Pillow==11.0.0
-fastapi==0.115.6
+Pillow==13.0.0
+fastapi==0.170.9
 uvicorn[standard]==0.34.0
