@@ -20,12 +20,18 @@ from src.scraper import slugify_tr
 logger = logging.getLogger(__name__)
 
 
-def _fetch_active_ilanlar_from_api(api_base_url: str, city_query: Optional[str] = None) -> List[SimpleNamespace]:
+def _fetch_active_ilanlar_from_api(
+    api_base_url: str,
+    city_query: Optional[str] = None,
+    ilan_turu: Optional[str] = None,
+) -> List[SimpleNamespace]:
     """Fetch active announcements from the FastAPI server."""
     url = f"{api_base_url.rstrip('/')}/ilanlar"
     params = {"aktif_sadece": "true", "limit": 500}
     if city_query:
         params["il"] = city_query
+    if ilan_turu:
+        params["ilan_turu"] = ilan_turu
     with httpx.Client(timeout=httpx.Timeout(15.0, connect=10.0)) as client:
         resp = client.get(url, params=params)
         resp.raise_for_status()
@@ -58,11 +64,16 @@ def _is_active(ilan: Ilan, today: date) -> bool:
     return deadline >= today
 
 
-def _get_active_ilanlar(city_query: Optional[str] = None) -> List:
+def _get_active_ilanlar(
+    city_query: Optional[str] = None,
+    ilan_turu: Optional[str] = None,
+) -> List:
     api_base_url = os.getenv("API_BASE_URL", "").strip()
     if api_base_url:
         try:
-            return _fetch_active_ilanlar_from_api(api_base_url, city_query=city_query)
+            return _fetch_active_ilanlar_from_api(
+                api_base_url, city_query=city_query, ilan_turu=ilan_turu
+            )
         except Exception as exc:
             logger.warning("API üzerinden ilanlar çekilemedi (%s): %s — DB'ye düşülüyor.", api_base_url, exc)
 
@@ -73,6 +84,9 @@ def _get_active_ilanlar(city_query: Optional[str] = None) -> List:
         rows = list(session.execute(select(Ilan).order_by(Ilan.id.desc())).scalars().all())
 
     active = [r for r in rows if _is_active(r, today)]
+    if ilan_turu:
+        turu = ilan_turu.strip().lower()
+        active = [r for r in active if (r.ilan_turu or "isci") == turu]
     if target_slug:
         active = [r for r in active if slugify_tr(r.il, max_len=40) == target_slug]
     return active
@@ -122,13 +136,49 @@ class TelegramCommandListener:
         lower = cmd.lower()
         if lower.startswith("/start") or lower.startswith("/help") or lower.startswith("/yardim"):
             welcome = (
-                "👋 <b>İŞKUR Kurumdışı Kamu İlanları Botuna Hoş Geldiniz!</b>\n\n"
+                "👋 <b>İŞKUR Kamu İşçi &amp; Memur İlanları Botuna Hoş Geldiniz!</b>\n\n"
                 "Kullanabileceğiniz komutlar:\n"
                 "• <code>/iller</code> — Günü geçmemiş ilanı olan illeri listeler\n"
                 "• <code>/il adana</code> — Seçtiğiniz ildeki aktif ilanları getirir\n"
+                "• <code>/memur</code> — Güncel kamu memur alım ilanlarını listeler\n"
+                "• <code>/isci</code> — Güncel kurumdışı kamu işçi ilanlarını listeler\n"
+                "• <code>/ilanlar</code> — Her iki ilan türünü birlikte listeler\n"
                 "• Doğrudan il adını da yazabilirsiniz (ör. <code>bartın</code>)"
             )
             self._send_text(chat_id, welcome)
+            return
+
+        if lower.startswith("/memur"):
+            results = _get_active_ilanlar(ilan_turu="memur")
+            if not results:
+                self._send_text(chat_id, "Şu anda günü geçmemiş kamu memur alım ilanı bulunmuyor.")
+                return
+            self._send_text(chat_id, f"🏛️ Güncel <b>{len(results)}</b> kamu memur alım ilanı bulundu:")
+            for ilan in results[:20]:
+                self._send_text(chat_id, self.notifier._format_caption(ilan))
+                time.sleep(0.7)
+            return
+
+        if lower.startswith("/isci"):
+            results = _get_active_ilanlar(ilan_turu="isci")
+            if not results:
+                self._send_text(chat_id, "Şu anda günü geçmemiş kamu işçi alım ilanı bulunmuyor.")
+                return
+            self._send_text(chat_id, f"📢 Güncel <b>{len(results)}</b> kamu işçi alım ilanı bulundu:")
+            for ilan in results[:20]:
+                self._send_text(chat_id, self.notifier._format_caption(ilan))
+                time.sleep(0.7)
+            return
+
+        if lower.startswith("/ilanlar"):
+            results = _get_active_ilanlar()
+            if not results:
+                self._send_text(chat_id, "Şu anda günü geçmemiş aktif ilan bulunmuyor.")
+                return
+            self._send_text(chat_id, f"📋 Toplam <b>{len(results)}</b> güncel ilan bulundu (ilk 20 gösteriliyor):")
+            for ilan in results[:20]:
+                self._send_text(chat_id, self.notifier._format_caption(ilan))
+                time.sleep(0.7)
             return
 
         if lower.startswith("/iller"):

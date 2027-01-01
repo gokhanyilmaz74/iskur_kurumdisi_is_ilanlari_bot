@@ -35,6 +35,7 @@ class IlanOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    ilan_turu: str = "isci"
     il: str
     ilce: Optional[str] = None
     kurum_adi: Optional[str] = None
@@ -44,6 +45,9 @@ class IlanOut(BaseModel):
     meslek_adi: Optional[str] = None
     acik_is_sayisi: Optional[str] = None
     basvuru_tarihleri: Optional[str] = None
+    kpss_bilgisi: Optional[str] = None
+    egitim_sartlari: Optional[str] = None
+    ozel_sartlar: Optional[str] = None
     pdf_url: str
     telegram_gonderildi: bool
     olusturulma_zamani: datetime
@@ -72,13 +76,37 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "ok"}
 
 
+@app.get("/istatistikler", tags=["Sistem"])
+def get_istatistikler(db: Session = Depends(get_db)):
+    today = date.today()
+    rows = list(db.execute(select(Ilan)).scalars().all())
+    isci_all = [r for r in rows if (r.ilan_turu or "isci") == "isci"]
+    memur_all = [r for r in rows if r.ilan_turu == "memur"]
+    return {
+        "toplam": len(rows),
+        "aktif_toplam": sum(1 for r in rows if _is_active(r, today)),
+        "isci": {
+            "toplam": len(isci_all),
+            "aktif": sum(1 for r in isci_all if _is_active(r, today)),
+        },
+        "memur": {
+            "toplam": len(memur_all),
+            "aktif": sum(1 for r in memur_all if _is_active(r, today)),
+        },
+    }
+
+
 @app.get("/iller", response_model=List[IlOzet], tags=["İlanlar"])
 def list_iller(
+    ilan_turu: Optional[str] = Query(None, description="İlan türü filtresi: isci veya memur"),
     aktif_sadece: bool = Query(True, description="Sadece günü geçmemiş ilanları say"),
     db: Session = Depends(get_db),
 ):
     today = date.today()
     rows = list(db.execute(select(Ilan)).scalars().all())
+    if ilan_turu:
+        turu = ilan_turu.strip().lower()
+        rows = [r for r in rows if (r.ilan_turu or "isci") == turu]
     if aktif_sadece:
         rows = [r for r in rows if _is_active(r, today)]
     counts = Counter(r.il for r in rows)
@@ -91,6 +119,7 @@ def list_iller(
 @app.get("/ilanlar", response_model=List[IlanOut], tags=["İlanlar"])
 def list_ilanlar(
     il: Optional[str] = Query(None, description="İl adı filtresi (ör. adana, bartın)"),
+    ilan_turu: Optional[str] = Query(None, description="İlan türü filtresi: isci veya memur"),
     aktif_sadece: bool = Query(True, description="Sadece günü geçmemiş ilanları getir"),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -99,6 +128,9 @@ def list_ilanlar(
     today = date.today()
     rows = list(db.execute(select(Ilan).order_by(Ilan.id.desc())).scalars().all())
 
+    if ilan_turu:
+        turu = ilan_turu.strip().lower()
+        rows = [r for r in rows if (r.ilan_turu or "isci") == turu]
     if aktif_sadece:
         rows = [r for r in rows if _is_active(r, today)]
     if il:

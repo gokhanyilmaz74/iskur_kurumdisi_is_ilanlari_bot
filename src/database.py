@@ -29,6 +29,9 @@ class Ilan(Base):
     __tablename__ = "ilanlar"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ilan_turu: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="isci", server_default="isci", index=True
+    )
     il: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     ilce: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     kurum_adi: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
@@ -38,6 +41,9 @@ class Ilan(Base):
     meslek_adi: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     acik_is_sayisi: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     basvuru_tarihleri: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    kpss_bilgisi: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    egitim_sartlari: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ozel_sartlar: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     pdf_url: Mapped[str] = mapped_column(Text, nullable=False)
     pdf_url_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     dosya_yolu: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -148,6 +154,19 @@ def init_db() -> None:
                 "ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS gemini_temizlendi BOOLEAN NOT NULL DEFAULT FALSE;"
             )
         )
+        conn.execute(
+            text(
+                "ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS ilan_turu VARCHAR(20) NOT NULL DEFAULT 'isci';"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_ilanlar_ilan_turu ON ilanlar (ilan_turu);"
+            )
+        )
+        conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS kpss_bilgisi VARCHAR(200);"))
+        conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS egitim_sartlari TEXT;"))
+        conn.execute(text("ALTER TABLE ilanlar ADD COLUMN IF NOT EXISTS ozel_sartlar TEXT;"))
     logger.info("Veritabanı tabloları hazır.")
 
 
@@ -173,6 +192,7 @@ def ilan_exists(session: Session, pdf_url_hash: str) -> bool:
 def create_ilan(session: Session, data: dict) -> Ilan:
     """Insert a new Ilan record into the database."""
     ilan = Ilan(
+        ilan_turu=data.get("ilan_turu", "isci"),
         il=data["il"],
         ilce=data.get("ilce"),
         kurum_adi=data.get("kurum_adi"),
@@ -182,6 +202,9 @@ def create_ilan(session: Session, data: dict) -> Ilan:
         meslek_adi=data.get("meslek_adi"),
         acik_is_sayisi=data.get("acik_is_sayisi"),
         basvuru_tarihleri=data.get("basvuru_tarihleri"),
+        kpss_bilgisi=data.get("kpss_bilgisi"),
+        egitim_sartlari=data.get("egitim_sartlari"),
+        ozel_sartlar=data.get("ozel_sartlar"),
         pdf_url=data["pdf_url"],
         pdf_url_hash=data["pdf_url_hash"],
         dosya_yolu=data.get("dosya_yolu"),

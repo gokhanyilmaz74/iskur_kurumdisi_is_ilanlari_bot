@@ -26,13 +26,43 @@ class TelegramNotifier:
         return bool(self.bot_token and self.chat_id)
 
     def _format_caption(self, ilan: Ilan) -> str:
+        ilan_turu = getattr(ilan, "ilan_turu", "isci") or "isci"
         il = html.escape(ilan.il or "-")
         ilce = html.escape(ilan.ilce) if ilan.ilce else None
         kurum = html.escape(ilan.kurum_adi or ilan.baslik or "-")
+        url = html.escape(ilan.pdf_url)
+
+        if ilan_turu == "memur":
+            kadro = html.escape(ilan.meslek_adi or "Belirtilmemiş")
+            alim_sayisi = html.escape(ilan.acik_is_sayisi or "Belirtilmemiş")
+            yayin = html.escape(ilan.yayin_tarihi) if getattr(ilan, "yayin_tarihi", None) else None
+            son_basvuru = html.escape(
+                ilan.basvuru_tarihleri or ilan.son_basvuru_tarihi or "Belirtilmemiş"
+            )
+            kpss = html.escape(ilan.kpss_bilgisi) if getattr(ilan, "kpss_bilgisi", None) else None
+
+            lines = [
+                "🏛️ <b>KAMU MEMUR ALIM İLANI</b>",
+                f"📍 <b>İl:</b> {il}" + (f" / {ilce}" if ilce else ""),
+                f"🏢 <b>Kurum:</b> {kurum}",
+            ]
+            if (ilan.meslek_adi or "").startswith("•"):
+                lines.append(f"📌 <b>Kadro:</b>\n{kadro}")
+            else:
+                lines.append(f"📌 <b>Kadro:</b> {kadro}")
+            if alim_sayisi != "Belirtilmemiş":
+                lines.append(f"👥 <b>Alım Sayısı:</b> {alim_sayisi}")
+            if kpss:
+                lines.append(f"🎓 <b>KPSS:</b> {kpss}")
+            if yayin:
+                lines.append(f"📅 <b>Yayın Tarihi:</b> {yayin}")
+            lines.append(f"🗓️ <b>Son Başvuru:</b> {son_basvuru}")
+            lines.append(f"📄 <b>İlan Bağlantısı:</b> <a href=\"{url}\">İŞKUR İlan Bağlantısı</a>")
+            return "\n".join(lines)[:4000]
+
         meslek = html.escape(ilan.meslek_adi or "Okunamadı")
         acik_is = html.escape(ilan.acik_is_sayisi or "Okunamadı")
         basvuru_tarih = html.escape(ilan.basvuru_tarihleri or ilan.son_basvuru_tarihi or "Belirtilmemiş")
-        url = html.escape(ilan.pdf_url)
 
         lines = [
             "📢 <b>Yeni İŞKUR Kurumdışı Kamu İlanı</b>",
@@ -47,7 +77,7 @@ class TelegramNotifier:
             lines.append(f"🗓 <b>Başvuru Tarihleri:</b> {basvuru_tarih}")
         lines.append(f"🔗 <b>Kaynak:</b> <a href=\"{url}\">İŞKUR İlan Bağlantısı</a>")
 
-        return "\n".join(lines)
+        return "\n".join(lines)[:4000]
 
     @retry(
         stop=stop_after_attempt(3),
