@@ -136,7 +136,7 @@ class TelegramCommandListener:
         lower = cmd.lower()
         if lower.startswith("/start") or lower.startswith("/help") or lower.startswith("/yardim"):
             welcome = (
-                "👋 <b>İŞKUR Kamu Memur Kurumdışı İşçi İlanları Botuna Hoş Geldiniz!</b>\n\n"
+                "👋 <b>İŞKUR Kamu Memur &amp; Kurumdışı İşçi İlanları Botuna Hoş Geldiniz!</b>\n\n"
                 "Kullanabileceğiniz komutlar:\n"
                 "• <code>/iller</code> — Günü geçmemiş ilanı olan illeri listeler\n"
                 "• <code>/il adana</code> — Seçtiğiniz ildeki aktif ilanları getirir\n"
