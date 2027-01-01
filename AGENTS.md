@@ -36,13 +36,16 @@ Bu dosya, yapay zeka asistanlarının projeyi her seferinde tüm kaynak kodları
 ### `log`
 - `id`, `seviye`, `modul`, `il`, `url`, `hata_mesaji`, `olusturulma_zamani`
 
-## 4. FastAPI Uç Noktaları (`src/api.py`)
-- `GET /health` — DB sağlık kontrolü
-- `GET /istatistikler` — `isci` ve `memur` toplam/aktif ilan sayıları
-- `GET /iller?aktif_sadece=true&ilan_turu=memur` — Aktif ilanı olan iller ve sayıları
-- `GET /ilanlar?il=istanbul&ilan_turu=memur&aktif_sadece=true&limit=100&offset=0` — Filtreli ilan listesi
-- `GET /ilanlar/{ilan_id}` — Tekil ilan detayı
-- `GET /loglar?limit=50` — Son hata/uyarı logları
+## 4. FastAPI Uç Noktaları (`src/api.py` — `http://127.0.0.1:8000`)
+- `GET http://127.0.0.1:8000/docs` — Swagger UI (interaktif API dokümantasyonu)
+- `GET http://127.0.0.1:8000/redoc` — ReDoc API dokümantasyonu
+- `GET http://127.0.0.1:8000/openapi.json` — OpenAPI JSON şeması
+- `GET http://127.0.0.1:8000/health` — DB sağlık kontrolü
+- `GET http://127.0.0.1:8000/istatistikler` — `isci` ve `memur` toplam/aktif ilan sayıları
+- `GET http://127.0.0.1:8000/iller?aktif_sadece=true&ilan_turu=memur` — Aktif ilanı olan iller ve sayıları (`ilan_turu` opsiyonel: `isci` / `memur`)
+- `GET http://127.0.0.1:8000/ilanlar?il=istanbul&ilan_turu=memur&aktif_sadece=true&limit=100&offset=0` — Filtreli ilan listesi
+- `GET http://127.0.0.1:8000/ilanlar/{ilan_id}` — Tekil ilan detayı
+- `GET http://127.0.0.1:8000/loglar?limit=50` — Son hata/uyarı logları
 
 ## 5. Önemli Ortam Değişkenleri (`.env`)
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` (opsiyonel `DATABASE_URL`)
