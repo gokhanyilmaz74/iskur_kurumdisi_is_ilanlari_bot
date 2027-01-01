@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.orm import Session
@@ -42,6 +42,9 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    req_path = getattr(getattr(request, "url", None), "path", "")
+    if req_path.rstrip("/") == "/loglar":
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -183,7 +186,10 @@ def list_ilanlar(
 
 
 @app.get("/ilanlar/{ilan_id}", response_model=IlanOut, tags=["İlanlar"])
-def get_ilan(ilan_id: int, db: Session = Depends(get_db)):
+def get_ilan(
+    ilan_id: int = Path(..., ge=1, le=2147483647),
+    db: Session = Depends(get_db),
+):
     ilan = db.get(Ilan, ilan_id)
     if not ilan:
         raise HTTPException(status_code=404, detail="İlan bulunamadı")
@@ -197,7 +203,11 @@ def list_loglar(
     db: Session = Depends(get_db),
 ):
     admin_key = os.getenv("ADMIN_API_KEY", "").strip()
-    if not admin_key or not x_api_key or not secrets.compare_digest(x_api_key, admin_key):
+    if (
+        not admin_key
+        or not x_api_key
+        or not secrets.compare_digest(x_api_key.encode("utf-8"), admin_key.encode("utf-8"))
+    ):
         raise HTTPException(status_code=403, detail="Bu uç noktaya erişim yetkiniz yok")
     stmt = select(Log).order_by(Log.id.desc()).limit(limit)
     return list(db.execute(stmt).scalars().all())

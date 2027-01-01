@@ -18,7 +18,8 @@ from src.domain import (
     slugify_tr,
     today_tr,
 )
-from src.notifier import TELEGRAM_API_BASE, TelegramNotifier, _extract_retry_after
+from src.notifier import TELEGRAM_API_BASE, TelegramNotifier, _extract_retry_after, _utf16_len
+from src.text_utils import redact_telegram_token
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,8 @@ class _TransientBotApiError(Exception):
 
 
 def _split_text(text: str, max_len: int = _MAX_TELEGRAM_TEXT_CHARS) -> List[str]:
-    """Split a long Telegram message into <= max_len chunks on newline boundaries."""
-    if len(text) <= max_len:
+    """Split a long Telegram message into <= max_len UTF-16 code-unit chunks on newline boundaries."""
+    if _utf16_len(text) <= max_len:
         return [text]
 
     chunks: List[str] = []
@@ -47,20 +48,35 @@ def _split_text(text: str, max_len: int = _MAX_TELEGRAM_TEXT_CHARS) -> List[str]
     current_len = 0
 
     for line in text.split("\n"):
-        if len(line) > max_len:
+        line_len = _utf16_len(line)
+        if line_len > max_len:
             if current_lines:
                 chunks.append("\n".join(current_lines))
                 current_lines = []
                 current_len = 0
-            for idx in range(0, len(line), max_len):
-                chunks.append(line[idx : idx + max_len])
+            pos = 0
+            n = len(line)
+            while pos < n:
+                lo, hi = pos + 1, n
+                best = pos + 1
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    if _utf16_len(line[pos:mid]) <= max_len:
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if best <= pos:
+                    best = pos + 1
+                chunks.append(line[pos:best])
+                pos = best
             continue
 
-        added_len = len(line) if not current_lines else len(line) + 1
+        added_len = line_len if not current_lines else line_len + 1
         if current_len + added_len > max_len:
             chunks.append("\n".join(current_lines))
             current_lines = [line]
-            current_len = len(line)
+            current_len = line_len
         else:
             current_lines.append(line)
             current_len += added_len
@@ -75,17 +91,30 @@ def _fetch_active_ilanlar_from_api(
     city_query: Optional[str] = None,
     ilan_turu: Optional[str] = None,
     client: Optional[httpx.Client] = None,
+    *,
+    limit: Optional[int] = None,
+    max_pages: int = 20,
 ) -> List[SimpleNamespace]:
-    """Fetch all active announcements from the FastAPI server with pagination."""
+    """Fetch active announcements from the FastAPI server with bounded pagination."""
+    if limit is not None and limit < 1:
+        return []
     url = f"{api_base_url.rstrip('/')}/ilanlar"
     results: List[SimpleNamespace] = []
     offset = 0
-    page_size = 500
+    pages = 0
     owns_client = client is None
     http = client or httpx.Client(timeout=httpx.Timeout(15.0, connect=10.0))
 
     try:
-        while True:
+        while pages < max_pages:
+            if limit is not None:
+                remaining = limit - len(results)
+                if remaining < 1:
+                    break
+                page_size = min(remaining, 500)
+            else:
+                page_size = 500
+
             params: dict = {
                 "aktif_sadece": "true",
                 "limit": page_size,
@@ -98,6 +127,7 @@ def _fetch_active_ilanlar_from_api(
             resp = http.get(url, params=params)
             resp.raise_for_status()
             batch = resp.json()
+            pages += 1
             if not batch:
                 break
             results.extend(SimpleNamespace(**item) for item in batch)
@@ -108,7 +138,7 @@ def _fetch_active_ilanlar_from_api(
         if owns_client:
             http.close()
 
-    return results
+    return results[:limit] if limit is not None else results
 
 
 def _fetch_iller_from_api(
@@ -141,18 +171,24 @@ def _fetch_iller_from_api(
 def _get_active_ilanlar(
     city_query: Optional[str] = None,
     ilan_turu: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> List:
+    if limit is not None and limit < 1:
+        return []
     api_base_url = os.getenv("API_BASE_URL", "").strip()
     if api_base_url:
         try:
             return _fetch_active_ilanlar_from_api(
-                api_base_url, city_query=city_query, ilan_turu=ilan_turu
+                api_base_url,
+                city_query=city_query,
+                ilan_turu=ilan_turu,
+                limit=limit,
             )
         except Exception as exc:
             logger.warning(
                 "API üzerinden ilanlar çekilemedi (%s): %s — DB'ye düşülüyor.",
-                api_base_url,
-                exc,
+                redact_telegram_token(api_base_url),
+                redact_telegram_token(str(exc)),
             )
 
     target_slug: Optional[str] = None
@@ -170,11 +206,80 @@ def _get_active_ilanlar(
     if target_slug is not None:
         stmt = stmt.where(Ilan.il_slug == target_slug)
     stmt = stmt.order_by(Ilan.id.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
 
     with get_session() as session:
         rows = list(session.execute(stmt).scalars().all())
 
     return [r for r in rows if is_listing_active(r, today)]
+
+
+def _get_active_ilan_count(
+    city_query: Optional[str] = None,
+    ilan_turu: Optional[str] = None,
+) -> Optional[int]:
+    """Return total active announcement count via lightweight API summary or DB COUNT."""
+    norm_turu = ilan_turu.strip().lower() if ilan_turu else None
+    api_base_url = os.getenv("API_BASE_URL", "").strip()
+    if api_base_url:
+        try:
+            if city_query:
+                target_slug = slugify_city(city_query, max_len=40)
+                if target_slug is None:
+                    return 0
+                iller = _fetch_iller_from_api(api_base_url, ilan_turu=norm_turu)
+                return sum(
+                    cnt
+                    for il_name, cnt in iller
+                    if slugify_city(il_name, max_len=40) == target_slug
+                )
+            url = f"{api_base_url.rstrip('/')}/istatistikler"
+            with httpx.Client(timeout=httpx.Timeout(15.0, connect=10.0)) as http:
+                resp = http.get(url)
+                resp.raise_for_status()
+                data = resp.json()
+            if isinstance(data, dict):
+                if norm_turu in ("isci", "memur"):
+                    section = data.get(norm_turu)
+                    if isinstance(section, dict) and "aktif" in section:
+                        return int(section["aktif"])
+                if "aktif_toplam" in data:
+                    return int(data["aktif_toplam"])
+        except Exception as exc:
+            logger.warning(
+                "API üzerinden ilan sayısı çekilemedi (%s): %s — DB'ye düşülüyor.",
+                redact_telegram_token(api_base_url),
+                redact_telegram_token(str(exc)),
+            )
+
+    target_slug: Optional[str] = None
+    if city_query:
+        target_slug = slugify_city(city_query, max_len=40)
+        if target_slug is None:
+            return 0
+
+    today = today_tr()
+    stmt = select(func.count(Ilan.id)).where(
+        or_(Ilan.son_basvuru_date.is_(None), Ilan.son_basvuru_date >= today)
+    )
+    if norm_turu:
+        stmt = stmt.where(Ilan.ilan_turu == norm_turu)
+    if target_slug is not None:
+        stmt = stmt.where(Ilan.il_slug == target_slug)
+
+    try:
+        with get_session() as session:
+            row = session.execute(stmt).first()
+        if row is None:
+            return None
+        return int(row[0])
+    except Exception as exc:
+        logger.warning(
+            "DB üzerinden aktif ilan sayısı alınamadı: %s",
+            redact_telegram_token(str(exc)),
+        )
+        return None
 
 
 def _get_active_iller(ilan_turu: Optional[str] = None) -> List[Tuple[str, int]]:
@@ -185,8 +290,8 @@ def _get_active_iller(ilan_turu: Optional[str] = None) -> List[Tuple[str, int]]:
         except Exception as exc:
             logger.warning(
                 "API üzerinden iller çekilemedi (%s): %s — DB'ye düşülüyor.",
-                api_base_url,
-                exc,
+                redact_telegram_token(api_base_url),
+                redact_telegram_token(str(exc)),
             )
 
     today = today_tr()
@@ -267,7 +372,7 @@ class TelegramCommandListener:
                     attempt,
                     max_attempts,
                     delay,
-                    exc,
+                    redact_telegram_token(str(exc)),
                 )
                 time.sleep(delay)
         raise RuntimeError("Telegram komut yanıtı döngüsü beklenmedik şekilde sonlandı")
@@ -292,10 +397,14 @@ class TelegramCommandListener:
                         "Komut yanıtı Telegram API hatası (chat_id=%s): HTTP %s — %s",
                         chat_id,
                         resp.status_code,
-                        resp.text[:300],
+                        redact_telegram_token(resp.text[:300]),
                     )
             except Exception as exc:
-                logger.warning("Komut yanıtı gönderilemedi (chat_id=%s): %s", chat_id, exc)
+                logger.warning(
+                    "Komut yanıtı gönderilemedi (chat_id=%s): %s",
+                    chat_id,
+                    redact_telegram_token(str(exc)),
+                )
 
     def _dispatch_listing_results(
         self, chat_id: int, empty_msg: str, header: str, results: List
@@ -365,34 +474,49 @@ class TelegramCommandListener:
             return
 
         if lower_cmd == "/memur":
-            results = _get_active_ilanlar(ilan_turu="memur")
-            suffix = " (ilk 20 gösteriliyor)" if len(results) > 20 else ""
+            results = _get_active_ilanlar(ilan_turu="memur", limit=20)
+            total_count = (
+                max(len(results), _get_active_ilan_count(ilan_turu="memur") or len(results))
+                if len(results) == 20
+                else len(results)
+            )
+            suffix = " (ilk 20 gösteriliyor)" if total_count > 20 else ""
             self._dispatch_listing_results(
                 chat_id,
                 "Şu anda günü geçmemiş kamu memur alım ilanı bulunmuyor.",
-                f"🏛️ Güncel <b>{len(results)}</b> kamu memur alım ilanı bulundu{suffix}:",
+                f"🏛️ Güncel <b>{total_count}</b> kamu memur alım ilanı bulundu{suffix}:",
                 results,
             )
             return
 
         if lower_cmd == "/isci":
-            results = _get_active_ilanlar(ilan_turu="isci")
-            suffix = " (ilk 20 gösteriliyor)" if len(results) > 20 else ""
+            results = _get_active_ilanlar(ilan_turu="isci", limit=20)
+            total_count = (
+                max(len(results), _get_active_ilan_count(ilan_turu="isci") or len(results))
+                if len(results) == 20
+                else len(results)
+            )
+            suffix = " (ilk 20 gösteriliyor)" if total_count > 20 else ""
             self._dispatch_listing_results(
                 chat_id,
                 "Şu anda günü geçmemiş kamu işçi alım ilanı bulunmuyor.",
-                f"📢 Güncel <b>{len(results)}</b> kamu işçi alım ilanı bulundu{suffix}:",
+                f"📢 Güncel <b>{total_count}</b> kamu işçi alım ilanı bulundu{suffix}:",
                 results,
             )
             return
 
         if lower_cmd == "/ilanlar":
-            results = _get_active_ilanlar()
-            suffix = " (ilk 20 gösteriliyor)" if len(results) > 20 else ""
+            results = _get_active_ilanlar(limit=20)
+            total_count = (
+                max(len(results), _get_active_ilan_count() or len(results))
+                if len(results) == 20
+                else len(results)
+            )
+            suffix = " (ilk 20 gösteriliyor)" if total_count > 20 else ""
             self._dispatch_listing_results(
                 chat_id,
                 "Şu anda günü geçmemiş aktif ilan bulunmuyor.",
-                f"📋 Toplam <b>{len(results)}</b> güncel ilan bulundu{suffix}:",
+                f"📋 Toplam <b>{total_count}</b> güncel ilan bulundu{suffix}:",
                 results,
             )
             return
@@ -425,16 +549,21 @@ class TelegramCommandListener:
         else:
             city = rest
 
-        results = _get_active_ilanlar(city_query=city)
+        results = _get_active_ilanlar(city_query=city, limit=20)
         empty_msg = (
             f"🔍 <b>{html.escape(city)}</b> için günü geçmemiş aktif ilan bulunamadı.\n"
             "Aktif illeri görmek için: <code>/iller</code>"
         )
         if results:
-            suffix = " (ilk 20 gösteriliyor)" if len(results) > 20 else ""
+            total_count = (
+                max(len(results), _get_active_ilan_count(city_query=city) or len(results))
+                if len(results) == 20
+                else len(results)
+            )
+            suffix = " (ilk 20 gösteriliyor)" if total_count > 20 else ""
             header = (
                 f"📌 <b>{html.escape(results[0].il)}</b> için günü geçmemiş "
-                f"<b>{len(results)}</b> ilan bulundu{suffix}:"
+                f"<b>{total_count}</b> ilan bulundu{suffix}:"
             )
         else:
             header = ""
@@ -449,13 +578,13 @@ class TelegramCommandListener:
             logger.warning(
                 "getUpdates HTTP %s hatası: %s",
                 resp.status_code,
-                resp.text[:300],
+                redact_telegram_token(resp.text[:300]),
             )
             return False
 
         data = resp.json()
         if not data.get("ok"):
-            logger.warning("getUpdates ok=False yanıtı: %s", data)
+            logger.warning("getUpdates ok=False yanıtı: %s", redact_telegram_token(str(data)))
             return False
 
         for update in data.get("result", []):
@@ -483,7 +612,7 @@ class TelegramCommandListener:
                     self._stop_event.wait(backoff)
                     backoff = min(backoff * 2.0, 60.0)
             except Exception as exc:
-                logger.error("getUpdates polling hatası: %s", exc)
+                logger.error("getUpdates polling hatası: %s", redact_telegram_token(str(exc)))
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2.0, 60.0)
 
@@ -510,3 +639,10 @@ class TelegramCommandListener:
                 self.notifier.close()
             except Exception:
                 pass
+        thread = getattr(self, "_thread", None)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and threading.current_thread() is not thread
+        ):
+            thread.join(timeout=5.0)

@@ -27,6 +27,7 @@ from src.domain import (
     slugify_city,
     slugify_tr,
 )
+from src.text_utils import redact_telegram_token
 
 logger = logging.getLogger(__name__)
 
@@ -256,18 +257,23 @@ def log_error(
     url: Optional[str] = None,
 ) -> None:
     """Safely persist an error/warning entry into the PostgreSQL `log` table."""
+    safe_msg = redact_telegram_token(hata_mesaji)
+    safe_url = redact_telegram_token(url) if url is not None else None
     try:
         with get_session() as session:
             entry = Log(
                 seviye=seviye[:20],
                 modul=modul[:100],
                 il=il[:100] if il else None,
-                url=url,
-                hata_mesaji=hata_mesaji,
+                url=safe_url,
+                hata_mesaji=safe_msg,
             )
             session.add(entry)
     except Exception as db_exc:
-        logger.warning("Hata DB `log` tablosuna yazılamadı: %s", db_exc)
+        logger.warning(
+            "Hata DB `log` tablosuna yazılamadı: %s",
+            redact_telegram_token(str(db_exc)),
+        )
 
 
 def init_db() -> None:

@@ -37,6 +37,7 @@ from src.scraper import (  # noqa: E402
     WafBlockedError,
     polite_sleep,
 )
+from src.text_utils import redact_telegram_token  # noqa: E402
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -47,6 +48,8 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("iskur_bot")
+
+_shutdown_event: Optional[threading.Event] = None
 
 
 def _snapshot_ilan(ilan: Ilan) -> SimpleNamespace:
@@ -131,8 +134,10 @@ def send_pending_notifications(
                 )
         except Exception as notify_exc:
             failed += 1
-            msg = f"Telegram bildirim gönderiminde hata (ilan_id={snap.id}): {notify_exc}"
-            logger.exception(msg)
+            msg = redact_telegram_token(
+                f"Telegram bildirim gönderiminde hata (ilan_id={snap.id}): {notify_exc}"
+            )
+            logger.error("%s", msg)
             log_error(
                 msg,
                 modul=f"notifier.{snap.ilan_turu}",
@@ -150,12 +155,17 @@ def process_province(
     province_url: str,
     ilan_turu: str = "isci",
     force_resend: bool = False,
+    stop_event: Optional[threading.Event] = None,
 ) -> Tuple[int, int, int, int, int]:
     """
     Process a single province page.
     Returns (found, new_count, duplicates, errors, sent_count).
     Raises on province-level fetch/WAF errors.
     """
+    active_stop = stop_event or _shutdown_event
+    if active_stop is not None and active_stop.is_set():
+        return 0, 0, 0, 0, 0
+
     if ilan_turu == "memur":
         items = scraper.parse_memur_province_page(province_name, province_url)
     else:
@@ -181,6 +191,9 @@ def process_province(
     sent_count = 0
 
     for item in items:
+        if active_stop is not None and active_stop.is_set():
+            logger.info("Kapanma sinyali nedeniyle il taraması durduruldu (%s).", province_name)
+            break
         pdf_hash = item["pdf_url_hash"]
         try:
             already_exists = pdf_hash in existing_hashes
@@ -347,8 +360,10 @@ def scan_category(
     ilan_turu: str,
     target_slugs: Optional[List[str]] = None,
     force_resend: bool = False,
+    stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, int]:
     """Scan all active provinces for a single category (`isci` or `memur`)."""
+    active_stop = stop_event or _shutdown_event
     stats = {
         "found": 0,
         "new": 0,
@@ -359,6 +374,9 @@ def scan_category(
     }
     listing_url = MEMUR_LISTING_URL if ilan_turu == "memur" else LISTING_URL
     failed_provinces: List[Tuple[str, str]] = []
+
+    if active_stop is not None and active_stop.is_set():
+        return stats
 
     try:
         provinces = (
@@ -374,16 +392,26 @@ def scan_category(
         return stats
 
     for idx, (province_name, province_url) in enumerate(provinces, start=1):
+        if active_stop is not None and active_stop.is_set():
+            logger.info("[%s] Kapanma sinyali nedeniyle kategori taraması durduruldu.", ilan_turu)
+            return stats
         try:
             if idx > 1:
                 polite_sleep(2.0, 5.0)
+            if active_stop is not None and active_stop.is_set():
+                return stats
+            pp_kwargs: Dict[str, object] = {
+                "ilan_turu": ilan_turu,
+                "force_resend": force_resend,
+            }
+            if stop_event is not None:
+                pp_kwargs["stop_event"] = stop_event
             f_cnt, n_cnt, d_cnt, e_cnt, s_cnt = process_province(
                 scraper,
                 notifier,
                 province_name,
                 province_url,
-                ilan_turu=ilan_turu,
-                force_resend=force_resend,
+                **pp_kwargs,
             )
             stats["found"] += f_cnt
             stats["new"] += n_cnt
@@ -391,6 +419,8 @@ def scan_category(
             stats["errors"] += e_cnt
             stats["sent"] += s_cnt
             if n_cnt > 0:
+                if active_stop is not None and active_stop.is_set():
+                    return stats
                 sent_now, failed_now = _after_province_new_records(
                     notifier, province_name, ilan_turu, target_slugs
                 )
@@ -421,6 +451,8 @@ def scan_category(
             )
 
     if failed_provinces:
+        if active_stop is not None and active_stop.is_set():
+            return stats
         cooldown = 30
         logger.info(
             "[%s] Hata alınan %d il %d sn beklendikten sonra tekrar denenecek: %s",
@@ -429,18 +461,31 @@ def scan_category(
             cooldown,
             ", ".join(p[0] for p in failed_provinces),
         )
-        time.sleep(cooldown)
+        if active_stop is not None:
+            if active_stop.wait(cooldown):
+                return stats
+        else:
+            time.sleep(cooldown)
         for idx, (province_name, province_url) in enumerate(failed_provinces, start=1):
+            if active_stop is not None and active_stop.is_set():
+                return stats
             try:
                 if idx > 1:
                     polite_sleep(3.0, 6.0)
+                if active_stop is not None and active_stop.is_set():
+                    return stats
+                pp_retry_kwargs: Dict[str, object] = {
+                    "ilan_turu": ilan_turu,
+                    "force_resend": force_resend,
+                }
+                if stop_event is not None:
+                    pp_retry_kwargs["stop_event"] = stop_event
                 f_cnt, n_cnt, d_cnt, e_cnt, s_cnt = process_province(
                     scraper,
                     notifier,
                     province_name,
                     province_url,
-                    ilan_turu=ilan_turu,
-                    force_resend=force_resend,
+                    **pp_retry_kwargs,
                 )
                 stats["found"] += f_cnt
                 stats["new"] += n_cnt
@@ -449,6 +494,8 @@ def scan_category(
                 stats["sent"] += s_cnt
                 logger.info("[%s] Tekrar deneme başarılı: %s (%d ilan)", ilan_turu, province_name, f_cnt)
                 if n_cnt > 0:
+                    if active_stop is not None and active_stop.is_set():
+                        return stats
                     sent_now, failed_now = _after_province_new_records(
                         notifier, province_name, ilan_turu, target_slugs
                     )
@@ -471,11 +518,13 @@ def scan_category(
 def run_check_cycle(
     scraper: Optional[IskurScraper] = None,
     notifier: Optional[TelegramNotifier] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, int]:
     """Run one full scrape, save, download, Gemini cleanup, and Telegram notification cycle."""
     started_at = datetime.now(timezone.utc)
     logger.info("=== İŞKUR Tarama Döngüsü Başladı ===")
 
+    active_stop = stop_event or _shutdown_event
     active_scraper = scraper or IskurScraper()
     active_notifier = notifier or TelegramNotifier()
 
@@ -494,12 +543,20 @@ def run_check_cycle(
 
     try:
         for category in ("isci", "memur"):
+            if active_stop is not None and active_stop.is_set():
+                logger.info("Kapanma sinyali alındı; kalan kategori taraması atlandı.")
+                break
+            scan_kwargs: Dict[str, object] = {
+                "target_slugs": target_slugs,
+                "force_resend": force_resend,
+            }
+            if stop_event is not None:
+                scan_kwargs["stop_event"] = stop_event
             cat_stats = scan_category(
                 active_scraper,
                 active_notifier,
                 category,
-                target_slugs=target_slugs,
-                force_resend=force_resend,
+                **scan_kwargs,
             )
             total_found += cat_stats["found"]
             total_new += cat_stats["new"]
@@ -509,28 +566,31 @@ def run_check_cycle(
             total_notify_failed += cat_stats["notify_failed"]
 
         # Auto-standardize any remaining uncleaned records BEFORE sending end-of-cycle queue
-        if os.getenv("GEMINI_API_KEY", "").strip():
+        if (active_stop is None or not active_stop.is_set()) and os.getenv("GEMINI_API_KEY", "").strip():
             try:
                 if target_slugs is None:
                     run_cleanup(batch_size=25, dry_run=False)
                 else:
                     for slug in target_slugs:
+                        if active_stop is not None and active_stop.is_set():
+                            break
                         run_cleanup(batch_size=25, dry_run=False, only_il_slug=slug)
             except Exception as exc:
                 logger.warning("Otomatik Gemini temizleme sırasında hata: %s", exc)
 
-        if active_notifier.is_configured():
-            if target_slugs is not None:
-                logger.info(
-                    "TARGET_CITIES aktif; bekleyen bildirimler yalnızca hedef iller için kontrol ediliyor."
+        if active_stop is None or not active_stop.is_set():
+            if active_notifier.is_configured():
+                if target_slugs is not None:
+                    logger.info(
+                        "TARGET_CITIES aktif; bekleyen bildirimler yalnızca hedef iller için kontrol ediliyor."
+                    )
+                sent_now, failed_now = send_pending_notifications(
+                    active_notifier, limit=200, il_slugs=target_slugs
                 )
-            sent_now, failed_now = send_pending_notifications(
-                active_notifier, limit=200, il_slugs=target_slugs
-            )
-            sent_count += sent_now
-            total_notify_failed += failed_now
-        else:
-            logger.warning("Telegram ayarları eksik; bildirim gönderimi atlandı.")
+                sent_count += sent_now
+                total_notify_failed += failed_now
+            else:
+                logger.warning("Telegram ayarları eksik; bildirim gönderimi atlandı.")
     finally:
         if hasattr(active_scraper, "close"):
             active_scraper.close()
@@ -559,6 +619,7 @@ def run_check_cycle(
 
 
 def main() -> None:
+    global _shutdown_event
     init_db()
 
     run_only_once = os.getenv("RUN_ONLY_ONCE", "false").strip().lower() in (
@@ -577,59 +638,73 @@ def main() -> None:
         )
 
     stop_event = threading.Event()
+    _shutdown_event = stop_event
     scheduler = BlockingScheduler(timezone="UTC")
     cmd_listener: Optional[TelegramCommandListener] = None
+    watcher_thread: Optional[threading.Thread] = None
 
-    def _handle_shutdown(signum, _frame):
-        logger.info("Kapanma sinyali alındı (%s); servisler durduruluyor...", signum)
+    def _handle_shutdown(_signum, _frame):
         stop_event.set()
-        if cmd_listener:
-            cmd_listener.stop()
-        if getattr(scheduler, "running", False):
-            scheduler.shutdown(wait=False)
 
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
 
-    # Start interactive Telegram command listener (/start, /iller, /il <sehir>) in normal mode
-    if not run_only_once:
-        cmd_listener = TelegramCommandListener()
-        cmd_listener.start()
-
-    # Run immediately on startup (respecting shutdown signals received during startup)
-    if not stop_event.is_set():
-        run_check_cycle()
-
-    if run_only_once or stop_event.is_set():
-        if cmd_listener:
-            cmd_listener.stop()
-        logger.info(
-            "RUN_ONLY_ONCE=true veya kapanma sinyali nedeniyle uygulama sonlandırılıyor."
-        )
-        return
-
-    scheduler.add_job(
-        run_check_cycle,
-        trigger="interval",
-        minutes=interval_minutes,
-        id="iskur_scrape_job",
-        replace_existing=True,
-        max_instances=1,
-        coalesce=True,
-        misfire_grace_time=300,
-    )
-
-    logger.info(
-        "Zamanlayıcı başlatıldı. Her %d dakikada bir tarama yapılacak.",
-        interval_minutes,
-    )
     try:
-        scheduler.start()
-    except (KeyboardInterrupt, SystemExit):
+        # Start interactive Telegram command listener (/start, /iller, /il <sehir>) in normal mode
+        if not run_only_once:
+            cmd_listener = TelegramCommandListener()
+            cmd_listener.start()
+
+        # Run immediately on startup (respecting shutdown signals received during startup)
+        if not stop_event.is_set():
+            run_check_cycle()
+
+        if run_only_once or stop_event.is_set():
+            logger.info(
+                "RUN_ONLY_ONCE=true veya kapanma sinyali nedeniyle uygulama sonlandırılıyor."
+            )
+            return
+
+        scheduler.add_job(
+            run_check_cycle,
+            trigger="interval",
+            minutes=interval_minutes,
+            id="iskur_scrape_job",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
+
+        logger.info(
+            "Zamanlayıcı başlatıldı. Her %d dakikada bir tarama yapılacak.",
+            interval_minutes,
+        )
+
+        def _shutdown_watcher() -> None:
+            stop_event.wait()
+            logger.info("Kapanma sinyali alındı; zamanlayıcı durduruluyor...")
+            if getattr(scheduler, "running", False):
+                scheduler.shutdown(wait=False)
+
+        watcher_thread = threading.Thread(
+            target=_shutdown_watcher,
+            name="shutdown-watcher",
+            daemon=True,
+        )
+        watcher_thread.start()
+
+        try:
+            scheduler.start()
+        except (KeyboardInterrupt, SystemExit):
+            logger.info("Zamanlayıcı durduruldu.")
+    finally:
         stop_event.set()
+        if watcher_thread is not None:
+            watcher_thread.join(timeout=2.0)
         if cmd_listener:
             cmd_listener.stop()
-        logger.info("Zamanlayıcı durduruldu.")
+        _shutdown_event = None
 
 
 if __name__ == "__main__":

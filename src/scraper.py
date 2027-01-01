@@ -30,6 +30,7 @@ _INITIAL_DOWNLOAD_DIR = DOWNLOAD_DIR
 
 MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024)))
 _INITIAL_MAX_PDF_BYTES = MAX_PDF_BYTES
+MAX_HTML_BYTES = 10 * 1024 * 1024
 
 ALLOWED_HOSTS = ("iskur.gov.tr",)
 TRANSIENT_HTTP_STATUSES = (429, 500, 502, 503, 504)
@@ -53,13 +54,20 @@ def get_download_dir() -> Path:
 
 def get_max_pdf_bytes() -> int:
     """Return active max PDF byte cap, honoring both module overrides and runtime env."""
+    default_cap = 25 * 1024 * 1024
     if MAX_PDF_BYTES != _INITIAL_MAX_PDF_BYTES:
-        return int(MAX_PDF_BYTES)
-    raw = os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024))
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 25 * 1024 * 1024
+        val = int(MAX_PDF_BYTES)
+    else:
+        raw = os.getenv("MAX_PDF_BYTES", str(default_cap))
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            logger.warning("Geçersiz MAX_PDF_BYTES değeri (%r); varsayılan kullanılıyor.", raw)
+            return default_cap
+    if val <= 0:
+        logger.warning("MAX_PDF_BYTES pozitif olmalıdır (alınan: %d); varsayılan kullanılıyor.", val)
+        return default_cap
+    return val
 
 
 def polite_sleep(min_s: float = 2.0, max_s: float = 5.0) -> None:
@@ -205,6 +213,9 @@ class IskurScraper:
             logger.warning("Geçici HTTP %s hatası: %s — yeniden denenecek", resp.status_code, url)
             raise _TransientHttpError(resp.status_code, url)
         resp.raise_for_status()
+
+        if max(len(resp.content), len(resp.text.encode("utf-8", errors="ignore"))) > MAX_HTML_BYTES:
+            raise ValueError(f"HTML yanıt boyutu sınırı ({MAX_HTML_BYTES} byte) aşıldı: {url}")
 
         # Detect F5/WAF rejection or outage pages that return HTTP 200
         content_type = _get_header(resp.headers, "content-type")
@@ -392,6 +403,9 @@ class IskurScraper:
         tmp_path: Path,
         max_pdf_bytes: int,
     ) -> int:
+        if max_pdf_bytes <= 0:
+            raise ValueError(f"Geçersiz PDF boyut sınırı: {max_pdf_bytes}")
+
         total_bytes = 0
         try:
             with self._request_with_safe_redirects("GET", pdf_url, headers=headers, stream=True) as resp:
@@ -401,29 +415,51 @@ class IskurScraper:
                 resp.raise_for_status()
 
                 content_type = _get_header(resp.headers, "content-type")
+                is_html = "text/html" in content_type.lower()
+                header_buf = bytearray()
+                header_checked = False
+
                 with open(tmp_path, "wb") as f:
-                    first_chunk = True
                     for chunk in resp.iter_bytes(chunk_size=65536):
                         if not chunk:
                             continue
-                        if first_chunk:
-                            snippet = chunk[:2000].decode("utf-8", errors="ignore").lower()
-                            if (
-                                "request rejected" in snippet
-                                or "the service is unavailable" in snippet
-                            ) and ("text/html" in content_type.lower() or not chunk.lstrip().startswith(b"%PDF")):
-                                raise WafBlockedError(
-                                    f"İŞKUR WAF/sunucu engeli veya geçici kesinti tespit edildi: {pdf_url}"
-                                )
-                            if not chunk.lstrip().startswith(b"%PDF"):
-                                raise ValueError(f"İndirilen dosya geçerli bir PDF değil: {pdf_url}")
-                            first_chunk = False
                         total_bytes += len(chunk)
                         if total_bytes > max_pdf_bytes:
                             raise ValueError(f"PDF boyut sınırı ({max_pdf_bytes} byte) aşıldı: {pdf_url}")
+
+                        if not header_checked:
+                            header_buf.extend(chunk)
+                            stripped = bytes(header_buf).lstrip()
+                            if not stripped:
+                                continue
+                            if stripped.startswith(b"%PDF"):
+                                header_checked = True
+                                f.write(header_buf)
+                                header_buf.clear()
+                                continue
+                            if len(stripped) < 4 and b"%PDF".startswith(stripped):
+                                continue
+
+                            snippet = bytes(header_buf[:2000]).decode("utf-8", errors="ignore").lower()
+                            if "request rejected" in snippet or "the service is unavailable" in snippet:
+                                raise WafBlockedError(
+                                    f"İŞKUR WAF/sunucu engeli veya geçici kesinti tespit edildi: {pdf_url}"
+                                )
+                            if is_html and len(header_buf) < 2000:
+                                continue
+                            raise ValueError(f"İndirilen dosya geçerli bir PDF değil: {pdf_url}")
+
                         f.write(chunk)
-                    if first_chunk:
+
+                    if total_bytes == 0:
                         raise ValueError(f"İndirilen PDF dosyası boş: {pdf_url}")
+                    if not header_checked:
+                        snippet = bytes(header_buf[:2000]).decode("utf-8", errors="ignore").lower()
+                        if "request rejected" in snippet or "the service is unavailable" in snippet:
+                            raise WafBlockedError(
+                                f"İŞKUR WAF/sunucu engeli veya geçici kesinti tespit edildi: {pdf_url}"
+                            )
+                        raise ValueError(f"İndirilen dosya geçerli bir PDF değil: {pdf_url}")
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)

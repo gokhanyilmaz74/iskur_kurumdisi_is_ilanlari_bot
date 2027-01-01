@@ -1,4 +1,6 @@
+import logging
 import os
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -61,7 +63,7 @@ class TelegramNotifierTests(unittest.TestCase):
             )
             caption_isci = notifier.format_ilan_caption(isci)
             self.assertEqual(caption_isci, notifier._format_caption(isci))
-            self.assertTrue(caption_isci.startswith("📢 <b>İŞKUR Kurumdışı Kamu İşçi İlanı</b>"))
+            self.assertTrue(caption_isci.startswith("📢 <b>İŞKUR Kurumdışı İşçi İlanı</b>"))
             self.assertIn("📌 <b>Kadro / Pozisyon:</b>\n• Şoför (2)\n• Temizlik İşçisi (3)", caption_isci)
             self.assertNotIn("🎓 <b>KPSS:</b>", caption_isci)
             self.assertIn(
@@ -201,6 +203,91 @@ class TelegramNotifierTests(unittest.TestCase):
         finally:
             notifier.close()
 
+    def test_httpx_and_httpcore_loggers_suppressed_to_warning(self) -> None:
+        self.assertEqual(logging.getLogger("httpx").level, logging.WARNING)
+        self.assertEqual(logging.getLogger("httpcore").level, logging.WARNING)
+
+    def test_notifier_redacts_telegram_token_in_error_and_retry_logs(self) -> None:
+        secret = "987654:SECRET_NOTIFIER_TOKEN"
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": secret, "TELEGRAM_CHAT_ID": "123"}):
+            notifier = self.notifier_mod.TelegramNotifier()
+        try:
+            req_err = self.httpx.RequestError(
+                f"Client error for url 'https://api.telegram.org/bot{secret}/sendMessage'"
+            )
+            mock_client = MagicMock()
+            mock_client.post.side_effect = [
+                req_err,
+                self.httpx.Response(
+                    400,
+                    text=f"Bad request https://api.telegram.org/bot{secret}/sendMessage",
+                ),
+            ]
+            notifier._client = mock_client
+
+            with (
+                patch.object(self.notifier_mod.time, "sleep"),
+                self.assertLogs(self.notifier_mod.logger, level="WARNING") as cm,
+            ):
+                self.assertFalse(notifier.send_ilan(_make_ilan(id=77)))
+
+            joined = "\n".join(cm.output)
+            self.assertNotIn(secret, joined)
+            self.assertIn("/bot<REDACTED>/sendMessage", joined)
+
+            mock_client.post.side_effect = self.httpx.RequestError(
+                f"Fatal url 'https://api.telegram.org/bot{secret}/sendMessage'"
+            )
+            with (
+                patch.object(self.notifier_mod.time, "sleep"),
+                self.assertLogs(self.notifier_mod.logger, level="ERROR") as cm_err,
+            ):
+                self.assertFalse(notifier.send_ilan(_make_ilan(id=78)))
+
+            joined_err = "\n".join(cm_err.output)
+            self.assertNotIn(secret, joined_err)
+            self.assertIn("/bot<REDACTED>/sendMessage", joined_err)
+        finally:
+            notifier.close()
+
+    def test_format_ilan_caption_utf16_limits_emojis_and_oversized_url(self) -> None:
+        self.assertEqual(self.notifier_mod._utf16_len("abc"), 3)
+        self.assertEqual(self.notifier_mod._utf16_len("😀🏛"), 4)
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"}):
+            notifier = self.notifier_mod.TelegramNotifier()
+        try:
+            # Non-BMP emojis count as 2 UTF-16 code units each
+            emoji_ilan = _make_ilan(
+                ilan_turu="memur",
+                kurum_adi="Kurum " + ("😀" * 1200),
+                meslek_adi="Kadro & <Birim> " + ("🏛" * 1500),
+                kpss_bilgisi="KPSS " + ("🎓" * 150),
+            )
+            emoji_caption = notifier.format_ilan_caption(emoji_ilan)
+            self.assertLessEqual(self.notifier_mod._utf16_len(emoji_caption), 4000)
+            self.assertEqual(emoji_caption.count("<b>"), emoji_caption.count("</b>"))
+            self.assertIn("İlan Bağlantısı</a>", emoji_caption)
+
+            # Oversized pdf_url must stay <= 4096 UTF-16 units with balanced HTML tags/entities
+            huge_url = "https://www.iskur.gov.tr/medya/" + ("a&b/" * 1100) + "doc.pdf"
+            url_ilan = _make_ilan(
+                ilan_turu="memur",
+                il="İstanbul",
+                ilce="Çankaya",
+                kpss_bilgisi="KPSS P3 70",
+                pdf_url=huge_url,
+            )
+            url_caption = notifier.format_ilan_caption(url_ilan)
+            self.assertLessEqual(self.notifier_mod._utf16_len(url_caption), 4096)
+            self.assertEqual(url_caption.count("<b>"), url_caption.count("</b>"))
+            self.assertEqual(url_caption.count("<a "), url_caption.count("</a>"))
+            last_amp = url_caption.rfind("&")
+            if last_amp != -1:
+                self.assertIn(";", url_caption[last_amp : last_amp + 6])
+        finally:
+            notifier.close()
+
 
 class BotCommandsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -322,7 +409,7 @@ class BotCommandsTests(unittest.TestCase):
 
             self.assertEqual(len(sent_messages), 21)
             self.assertIn("(ilk 20 gösteriliyor)", sent_messages[0][1])
-            self.assertIn("📢 <b>İŞKUR Kurumdışı Kamu İşçi İlanı</b>", sent_messages[1][1])
+            self.assertIn("📢 <b>İŞKUR Kurumdışı İşçi İlanı</b>", sent_messages[1][1])
         finally:
             listener.stop()
 
@@ -420,6 +507,116 @@ class BotCommandsTests(unittest.TestCase):
             self.assertTrue(any("ok=False" in msg for msg in cm.output))
         finally:
             listener._stop_event = MagicMock()
+            listener.stop()
+
+    def test_fetch_active_ilanlar_from_api_limit_bounds(self) -> None:
+        mock_client = MagicMock()
+        self.assertEqual(
+            self.bot_mod._fetch_active_ilanlar_from_api(
+                "http://api:8000", client=mock_client, limit=0
+            ),
+            [],
+        )
+        mock_client.get.assert_not_called()
+
+        mock_client.get.return_value = self.httpx.Response(
+            200, json_data=[{"id": i, "il": "Ankara"} for i in range(20)]
+        )
+        res20 = self.bot_mod._fetch_active_ilanlar_from_api(
+            "http://api:8000", client=mock_client, limit=20
+        )
+        self.assertEqual(len(res20), 20)
+        self.assertEqual(mock_client.get.call_count, 1)
+        self.assertEqual(mock_client.get.call_args.kwargs["params"]["limit"], 20)
+
+        mock_client.get.reset_mock()
+        mock_client.get.side_effect = [
+            self.httpx.Response(200, json_data=[{"id": i} for i in range(500)]),
+            self.httpx.Response(200, json_data=[{"id": i} for i in range(500, 600)]),
+        ]
+        res600 = self.bot_mod._fetch_active_ilanlar_from_api(
+            "http://api:8000", client=mock_client, limit=600
+        )
+        self.assertEqual(len(res600), 600)
+        self.assertEqual(mock_client.get.call_args_list[0].kwargs["params"]["limit"], 500)
+        self.assertEqual(mock_client.get.call_args_list[1].kwargs["params"]["limit"], 100)
+
+    def test_handle_message_uses_limit_20_and_count_lookup(self) -> None:
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "API_BASE_URL": ""}):
+            listener = self.bot_mod.TelegramCommandListener(sync_replies=True)
+        try:
+            sent_messages = []
+            listener._send_text = lambda cid, txt: sent_messages.append((cid, txt))
+
+            # Exactly 20 items returned -> calls _get_active_ilan_count
+            page20 = [_make_ilan(id=i, il="Ankara", ilan_turu="memur") for i in range(20)]
+            with (
+                patch.object(self.bot_mod, "_get_active_ilanlar", return_value=page20) as mock_get,
+                patch.object(self.bot_mod, "_get_active_ilan_count", return_value=45) as mock_cnt,
+                patch.object(self.bot_mod.time, "sleep"),
+            ):
+                listener._handle_message(501, "/memur")
+
+            mock_get.assert_called_once_with(ilan_turu="memur", limit=20)
+            mock_cnt.assert_called_once_with(ilan_turu="memur")
+            self.assertIn("<b>45</b> kamu memur alım ilanı bulundu (ilk 20 gösteriliyor):", sent_messages[0][1])
+
+            # Fewer than 20 items -> does NOT call _get_active_ilan_count
+            sent_messages.clear()
+            listener._last_cmd_ts.clear()
+            page5 = [_make_ilan(id=i, il="İzmir", ilan_turu="isci") for i in range(5)]
+            with (
+                patch.object(self.bot_mod, "_get_active_ilanlar", return_value=page5) as mock_get2,
+                patch.object(self.bot_mod, "_get_active_ilan_count") as mock_cnt2,
+                patch.object(self.bot_mod.time, "sleep"),
+            ):
+                listener._handle_message(502, "/il izmir")
+
+            mock_get2.assert_called_once_with(city_query="izmir", limit=20)
+            mock_cnt2.assert_not_called()
+            self.assertNotIn("ilk 20 gösteriliyor", sent_messages[0][1])
+        finally:
+            listener.stop()
+
+    def test_split_text_respects_utf16_length_and_stop_joins_thread(self) -> None:
+        chunks = self.bot_mod._split_text("😀" * 10, max_len=6)
+        self.assertEqual("".join(chunks), "😀" * 10)
+        self.assertTrue(all(self.bot_mod._utf16_len(c) <= 6 for c in chunks))
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok"}):
+            listener = self.bot_mod.TelegramCommandListener(sync_replies=True)
+        fake_thread = MagicMock(spec=threading.Thread)
+        fake_thread.is_alive.return_value = True
+        listener._thread = fake_thread
+        listener.stop()
+        fake_thread.join.assert_called_once_with(timeout=5.0)
+
+    def test_bot_commands_redacts_telegram_token_in_error_logs(self) -> None:
+        secret = "555666:SECRET_CMD_TOKEN"
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": secret, "API_BASE_URL": ""}):
+            listener = self.bot_mod.TelegramCommandListener(sync_replies=True)
+        try:
+            mock_client = MagicMock()
+            mock_client.post.side_effect = self.httpx.RequestError(
+                f"Failed https://api.telegram.org/bot{secret}/sendMessage"
+            )
+            mock_client.get.return_value = self.httpx.Response(
+                500, text=f"https://api.telegram.org/bot{secret}/getUpdates"
+            )
+            listener._client = mock_client
+
+            with (
+                patch.object(self.bot_mod.time, "sleep"),
+                self.assertLogs(self.bot_mod.logger, level="WARNING") as cm,
+            ):
+                listener._send_text(1, "merhaba")
+                listener._poll_once()
+
+            joined = "\n".join(cm.output)
+            self.assertNotIn(secret, joined)
+            self.assertIn("/bot<REDACTED>/sendMessage", joined)
+            self.assertIn("/bot<REDACTED>/getUpdates", joined)
+        finally:
             listener.stop()
 
 

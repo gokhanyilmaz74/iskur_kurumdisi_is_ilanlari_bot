@@ -503,6 +503,105 @@ class ScraperUnitTests(unittest.TestCase):
             finally:
                 scraper.close()
 
+    def test_stream_pdf_handles_sub4_byte_chunks_chunked_waf_zero_byte_and_bounds(self) -> None:
+        class _ChunkedResponse:
+            def __init__(self, chunks, headers=None, status_code=200):
+                self._chunks = chunks
+                self.headers = headers or {}
+                self.status_code = status_code
+
+            def raise_for_status(self):
+                return None
+
+            def iter_bytes(self, chunk_size=65536):
+                return iter(self._chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+        scraper = self.scraper_mod.IskurScraper()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir) / "doc.pdf.part"
+
+                # 1. Sub-4-byte initial chunks: b"%", b"PD", b"F-1.4..."
+                scraper.client.stream = MagicMock(
+                    return_value=_ChunkedResponse(
+                        [b"  ", b"%", b"PD", b"F-1.4\nbody"],
+                        headers={"content-type": "application/pdf"},
+                    )
+                )
+                nbytes = scraper._stream_pdf_to_disk(
+                    "https://www.iskur.gov.tr/medya/sub4.pdf",
+                    headers={},
+                    tmp_path=tmp_path,
+                    max_pdf_bytes=1024,
+                )
+                self.assertEqual(nbytes, len(b"  %PDF-1.4\nbody"))
+                self.assertEqual(tmp_path.read_bytes(), b"  %PDF-1.4\nbody")
+                tmp_path.unlink(missing_ok=True)
+
+                # 2. Chunked WAF HTML detection across small chunks
+                scraper.client.stream = MagicMock(
+                    return_value=_ChunkedResponse(
+                        [b"<ht", b"ml><bo", b"dy>Request ", b"Rejected</body></html>"],
+                        headers={"content-type": "text/html"},
+                    )
+                )
+                with self.assertRaises(self.scraper_mod.WafBlockedError):
+                    scraper._stream_pdf_to_disk(
+                        "https://www.iskur.gov.tr/medya/waf.pdf",
+                        headers={},
+                        tmp_path=tmp_path,
+                        max_pdf_bytes=1024,
+                    )
+                self.assertFalse(tmp_path.exists())
+
+                # 3. 0-byte PDF rejection
+                scraper.client.stream = MagicMock(
+                    return_value=_ChunkedResponse([], headers={"content-type": "application/pdf"})
+                )
+                with self.assertRaises(ValueError):
+                    scraper._stream_pdf_to_disk(
+                        "https://www.iskur.gov.tr/medya/empty.pdf",
+                        headers={},
+                        tmp_path=tmp_path,
+                        max_pdf_bytes=1024,
+                    )
+
+                # 4. Non-positive max_pdf_bytes rejected in _stream_pdf_to_disk and fallback in get_max_pdf_bytes
+                with self.assertRaises(ValueError):
+                    scraper._stream_pdf_to_disk(
+                        "https://www.iskur.gov.tr/medya/x.pdf",
+                        headers={},
+                        tmp_path=tmp_path,
+                        max_pdf_bytes=0,
+                    )
+
+            with patch.dict(os.environ, {"MAX_PDF_BYTES": "0"}, clear=False):
+                self.assertEqual(self.scraper_mod.get_max_pdf_bytes(), 25 * 1024 * 1024)
+            with patch.dict(os.environ, {"MAX_PDF_BYTES": "-10"}, clear=False):
+                self.assertEqual(self.scraper_mod.get_max_pdf_bytes(), 25 * 1024 * 1024)
+            with patch.object(self.scraper_mod, "MAX_PDF_BYTES", 0):
+                self.assertEqual(self.scraper_mod.get_max_pdf_bytes(), 25 * 1024 * 1024)
+
+            # 5. _fetch enforces MAX_HTML_BYTES cap
+            scraper.client.get = MagicMock(
+                return_value=self.httpx.Response(
+                    200,
+                    content=b"x" * 100,
+                    headers={"content-type": "text/html"},
+                )
+            )
+            with patch.object(self.scraper_mod, "MAX_HTML_BYTES", 50):
+                with self.assertRaises(ValueError):
+                    scraper._fetch("https://www.iskur.gov.tr/huge.html")
+        finally:
+            scraper.close()
+
 
 if __name__ == "__main__":
     unittest.main()

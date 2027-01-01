@@ -306,6 +306,111 @@ class PdfParserUnitTests(unittest.TestCase):
         finally:
             Path(pdf_path).unlink(missing_ok=True)
 
+    def test_render_page_pixmap_bounds_dpi_rejects_1dpi_bomb_and_post_render_oversize(self) -> None:
+        # 1. Normal A4 page (595 x 842 pts) at 300 DPI retains exact DPI=300
+        a4_page = _make_fake_page()
+        a4_page.rect = types.SimpleNamespace(width=595.0, height=842.0)
+        a4_page.get_pixmap.return_value = types.SimpleNamespace(width=2480, height=3508)
+        self.parser._render_page_pixmap(a4_page, 300, colorspace=self.fitz.csGRAY)
+        self.assertEqual(a4_page.get_pixmap.call_args.kwargs["dpi"], 300)
+        self.assertEqual(a4_page.get_pixmap.call_args.kwargs["colorspace"], self.fitz.csGRAY)
+
+        # 2. Oversized MediaBox (1500 x 1500 pts -> 6250 px at 300 DPI) scales down with 1px margin (4095 target)
+        wide_page = _make_fake_page()
+        wide_page.rect = types.SimpleNamespace(width=1500.0, height=1500.0)
+        wide_page.get_pixmap.return_value = types.SimpleNamespace(width=4083, height=4083)
+        self.parser._render_page_pixmap(wide_page, 300)
+        called_dpi = wide_page.get_pixmap.call_args.kwargs["dpi"]
+        self.assertEqual(called_dpi, int(300 * (4095 / (1500.0 * 300 / 72.0))))
+        self.assertLessEqual(1500.0 * called_dpi / 72.0, 4096)
+
+        # 3. Total pixel cap scaling (square page within max_dim_px=4096 but > max_total_pixels)
+        area_page = _make_fake_page()
+        area_page.rect = types.SimpleNamespace(width=720.0, height=720.0)  # 3000x3000 at 300 DPI
+        area_page.get_pixmap.return_value = types.SimpleNamespace(width=990, height=990)
+        self.parser._render_page_pixmap(area_page, 300, max_dim_px=4096, max_total_pixels=1_000_000)
+        area_dpi = area_page.get_pixmap.call_args.kwargs["dpi"]
+        self.assertLess(area_dpi, 300)
+        self.assertLessEqual((720.0 * area_dpi / 72.0) ** 2, 1_000_000)
+
+        # 4. Extreme PDF bomb where even 1 DPI exceeds max_dim_px -> ValueError before get_pixmap
+        bomb_page = _make_fake_page()
+        bomb_page.rect = types.SimpleNamespace(width=72.0 * 5000, height=720.0)
+        with self.assertRaises(ValueError):
+            self.parser._render_page_pixmap(bomb_page, 300)
+        bomb_page.get_pixmap.assert_not_called()
+
+        # 5. Post-render dimension rejection if get_pixmap returns oversized dimensions
+        bad_render_page = _make_fake_page()
+        bad_render_page.rect = types.SimpleNamespace(width=595.0, height=842.0)
+        bad_render_page.get_pixmap.return_value = types.SimpleNamespace(width=5000, height=100)
+        with self.assertRaises(ValueError):
+            self.parser._render_page_pixmap(bad_render_page, 300)
+
+    def test_ocr_timeout_30_and_oversized_page_resilience_preserves_native_and_prior_pages(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            tf.write(b"%PDF-1.4 dummy")
+            pdf_path = tf.name
+
+        try:
+            # Page 1: normal OCR succeeds and passes timeout=30
+            p1 = _make_fake_page("")
+            p1.rect = types.SimpleNamespace(width=595.0, height=842.0)
+            # Page 2: oversized MediaBox triggers ValueError in Priority 3 OCR, but has native text for basvuru_tarihleri
+            p2 = _make_fake_page(
+                "Başvuru Tarihleri: 05.10.2026 - 10.10.2026\n"
+                "Bu sayfada meslek ve sayı eksik ama tarih native metinde var."
+            )
+            p2.rect = types.SimpleNamespace(width=72.0 * 5000, height=720.0)
+
+            with (
+                patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False),
+                patch.object(self.fitz, "open", return_value=_FakeDoc([p1, p2])),
+                patch.object(self.Image, "frombytes", return_value=MagicMock()),
+                patch.object(self.ImageOps, "autocontrast", side_effect=lambda img: img),
+                patch.object(
+                    self.pytesseract,
+                    "image_to_string",
+                    return_value="Meslek Adı: Aşçı\nAçık İş Sayısı: 2\nBaşvuru Tarihleri: 01.10.2026",
+                ) as mock_ocr,
+            ):
+                isci_details = self.parser.extract_ilan_details(pdf_path)
+
+            self.assertEqual(mock_ocr.call_count, 1)
+            self.assertEqual(mock_ocr.call_args.kwargs["timeout"], 30)
+            self.assertIn("Aşçı", isci_details["meslek_adi"])
+            self.assertEqual(isci_details["acik_is_sayisi"], "2")
+
+            # Also verify memur extractor passes timeout=30 and preserves partial native fields on ValueError
+            mp1 = _make_fake_page("KPSS P3 en az 75 puan\nToplam Kadro Sayısı: 3\n" + ("x" * 20))
+            mp1.rect = types.SimpleNamespace(width=72.0 * 5000, height=720.0)
+            mp2 = _make_fake_page("")
+            mp2.rect = types.SimpleNamespace(width=595.0, height=842.0)
+
+            with (
+                patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False),
+                patch.object(self.fitz, "open", return_value=_FakeDoc([mp1, mp2])),
+                patch.object(self.Image, "frombytes", return_value=MagicMock()),
+                patch.object(self.ImageOps, "autocontrast", side_effect=lambda img: img),
+                patch.object(
+                    self.pytesseract,
+                    "image_to_string",
+                    side_effect=[
+                        RuntimeError("transient ocr error"),
+                        "Kadro Unvanı: • Memur\nBaşvuru Tarihleri: 02.10.2026 - 08.10.2026\nKPSS P3 en az 70 puan\n",
+                    ],
+                ) as mock_memur_ocr,
+            ):
+                memur_details = self.parser.extract_memur_details(pdf_path)
+
+            self.assertEqual(mock_memur_ocr.call_count, 2)
+            self.assertEqual(mock_memur_ocr.call_args.kwargs["timeout"], 30)
+            self.assertEqual(memur_details["acik_is_sayisi"], "3")
+            self.assertIn("P3 / En az 75 puan", memur_details["kpss_bilgisi"])
+            self.assertIn("Memur", memur_details["meslek_adi"])
+        finally:
+            Path(pdf_path).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

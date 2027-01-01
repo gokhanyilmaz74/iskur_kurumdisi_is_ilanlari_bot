@@ -3,6 +3,15 @@ from typing import Optional
 
 _TR_LOWER_MAP = str.maketrans({"I": "ı", "İ": "i"})
 _TR_UPPER_MAP = str.maketrans({"i": "İ", "ı": "I"})
+_TELEGRAM_TOKEN_PATH_RE = re.compile(r"/bot[^/\s?'\"<>]+")
+
+
+def redact_telegram_token(text: Optional[str]) -> str:
+    """Redact Telegram Bot API token segments (/bot<TOKEN>/...) from logs and errors."""
+    if text is None:
+        return ""
+    raw = text if isinstance(text, str) else str(text)
+    return _TELEGRAM_TOKEN_PATH_RE.sub("/bot<REDACTED>", raw)
 
 CONJUNCTIONS = {"ve", "ile", "için", "de", "da", "ya", "veya"}
 

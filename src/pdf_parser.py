@@ -112,6 +112,65 @@ def _extract_candidate_text(data: object) -> str:
     return str(first_part.get("text") or "").strip()
 
 
+def _render_page_pixmap(
+    page,
+    target_dpi: int,
+    *,
+    colorspace=None,
+    max_dim_px: int = 4096,
+    max_total_pixels: int = 16_777_216,
+):
+    """Render a PDF page at target_dpi while bounding output dimensions and total pixels."""
+    rect = getattr(page, "rect", None)
+    rect_w = getattr(rect, "width", None)
+    rect_h = getattr(rect, "height", None)
+
+    effective_dpi = target_dpi
+    if (
+        isinstance(rect_w, (int, float))
+        and not isinstance(rect_w, bool)
+        and isinstance(rect_h, (int, float))
+        and not isinstance(rect_h, bool)
+        and rect_w > 0
+        and rect_h > 0
+    ):
+        min_w = rect_w / 72.0
+        min_h = rect_h / 72.0
+        if min_w > max_dim_px or min_h > max_dim_px or (min_w * min_h) > max_total_pixels:
+            raise ValueError("PDF sayfa boyutu güvenli piksel sınırını aşıyor")
+
+        est_w = rect_w * (target_dpi / 72.0)
+        est_h = rect_h * (target_dpi / 72.0)
+        safe_dim = max(1, max_dim_px - 1)
+        dim_scale = (
+            min(1.0, safe_dim / est_w, safe_dim / est_h)
+            if (est_w > max_dim_px or est_h > max_dim_px)
+            else 1.0
+        )
+        scaled_area = (est_w * dim_scale) * (est_h * dim_scale)
+        safe_area = max(1, max_total_pixels - max_dim_px)
+        area_scale = (safe_area / scaled_area) ** 0.5 if scaled_area > max_total_pixels else 1.0
+        effective_dpi = max(1, int(target_dpi * dim_scale * area_scale))
+
+    if colorspace is not None:
+        pix = page.get_pixmap(dpi=effective_dpi, colorspace=colorspace)
+    else:
+        pix = page.get_pixmap(dpi=effective_dpi)
+
+    pix_w = getattr(pix, "width", None)
+    pix_h = getattr(pix, "height", None)
+    if (
+        isinstance(pix_w, (int, float))
+        and not isinstance(pix_w, bool)
+        and isinstance(pix_h, (int, float))
+        and not isinstance(pix_h, bool)
+    ):
+        if pix_w > max_dim_px or pix_h > max_dim_px or (pix_w * pix_h) > max_total_pixels:
+            raise ValueError("Render edilen PDF görseli piksel sınırını aşıyor")
+
+    return pix
+
+
 def _call_gemini_vision(
     page,
     prompt: str,
@@ -127,7 +186,7 @@ def _call_gemini_vision(
         return {}
 
     try:
-        pix = page.get_pixmap(dpi=150)
+        pix = _render_page_pixmap(page, 150)
         img_b64 = base64.b64encode(pix.tobytes("jpeg")).decode("ascii")
 
         url = f"{GEMINI_API_BASE}/{get_gemini_model()}:generateContent"
@@ -373,13 +432,32 @@ def extract_ilan_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
                 ):
                     logger.info("Sayfa %d için lokal Tesseract OCR uygulanıyor: %s", page_idx + 1, path.name)
                     for dpi, psm, use_ac in OCR_STRATEGIES:
-                        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
-                        img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                        if use_ac:
-                            img = ImageOps.autocontrast(img)
-                        ocr_text = pytesseract.image_to_string(
-                            img, lang="tur", config=f"--oem 3 --psm {psm}"
-                        )
+                        try:
+                            pix = _render_page_pixmap(page, dpi, colorspace=fitz.csGRAY)
+                            img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                            if use_ac:
+                                img = ImageOps.autocontrast(img)
+                            ocr_text = pytesseract.image_to_string(
+                                img, lang="tur", config=f"--oem 3 --psm {psm}", timeout=30
+                            )
+                        except ValueError as pix_exc:
+                            logger.warning(
+                                "Sayfa %d piksel sınırı nedeniyle OCR atlandı (%s): %s",
+                                page_idx + 1,
+                                path.name,
+                                pix_exc,
+                            )
+                            break
+                        except (RuntimeError, tesseract_err) as ocr_exc:
+                            logger.warning(
+                                "Sayfa %d OCR stratejisi başarısız (dpi=%s, psm=%s, %s): %s",
+                                page_idx + 1,
+                                dpi,
+                                psm,
+                                path.name,
+                                ocr_exc,
+                            )
+                            continue
                         cand = parse_fields_from_text(ocr_text)
                         for k, v in cand.items():
                             if not v:
@@ -693,13 +771,32 @@ def extract_memur_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
                 ):
                     logger.info("Memur sayfa %d için lokal Tesseract OCR uygulanıyor: %s", page_idx + 1, path.name)
                     for dpi, psm, use_ac in OCR_STRATEGIES:
-                        pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
-                        img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                        if use_ac:
-                            img = ImageOps.autocontrast(img)
-                        ocr_text = pytesseract.image_to_string(
-                            img, lang="tur", config=f"--oem 3 --psm {psm}"
-                        )
+                        try:
+                            pix = _render_page_pixmap(page, dpi, colorspace=fitz.csGRAY)
+                            img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                            if use_ac:
+                                img = ImageOps.autocontrast(img)
+                            ocr_text = pytesseract.image_to_string(
+                                img, lang="tur", config=f"--oem 3 --psm {psm}", timeout=30
+                            )
+                        except ValueError as pix_exc:
+                            logger.warning(
+                                "Memur sayfa %d piksel sınırı nedeniyle OCR atlandı (%s): %s",
+                                page_idx + 1,
+                                path.name,
+                                pix_exc,
+                            )
+                            break
+                        except (RuntimeError, tesseract_err) as ocr_exc:
+                            logger.warning(
+                                "Memur sayfa %d OCR stratejisi başarısız (dpi=%s, psm=%s, %s): %s",
+                                page_idx + 1,
+                                dpi,
+                                psm,
+                                path.name,
+                                ocr_exc,
+                            )
+                            continue
                         cand = parse_memur_fields_from_text(ocr_text)
                         for k, v in cand.items():
                             if not v:

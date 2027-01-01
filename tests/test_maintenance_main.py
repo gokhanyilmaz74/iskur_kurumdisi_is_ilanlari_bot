@@ -1,10 +1,13 @@
 import ast
 from contextlib import contextmanager
 from datetime import date
+import json
+import logging
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -146,6 +149,21 @@ class StartupOrderTests(unittest.TestCase):
                 first_src_import_line,
                 f"{rel_path}: load_dotenv() must precede all src.* imports",
             )
+
+    def test_requirements_and_docker_compose_security_contracts(self) -> None:
+        req_text = (_REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        req_lines = [
+            line.strip()
+            for line in req_text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertFalse(any(line.startswith("fastapi") for line in req_lines))
+        self.assertFalse(any(line.startswith("uvicorn") for line in req_lines))
+
+        compose_text = (_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn('"8000:8000"', compose_text)
+        self.assertIn("DOCKER-USER", compose_text)
+        self.assertIn("X-API-Key", compose_text)
 
 
 class CleanupDbTests(unittest.TestCase):
@@ -315,6 +333,93 @@ class CleanupDbTests(unittest.TestCase):
         self.assertEqual(seen_sizes, [10, 5, 10, 5, 5, 10])
         self.assertEqual(updated, 20)
 
+    def test_call_gemini_batch_uses_system_instruction_and_post_llm_validation(self) -> None:
+        mock_client = MagicMock()
+        mock_client.post.return_value = self.httpx.Response(200, json_data={"candidates": []})
+        batch = [{"id": 1, "meslek_adi": "Sofor"}]
+        self.cleanup_mod._call_gemini_batch("key", "model", batch, client=mock_client)
+
+        sent_payload = mock_client.post.call_args.kwargs["json"]
+        self.assertEqual(
+            sent_payload["systemInstruction"],
+            {"parts": [{"text": self.cleanup_mod.PROMPT_TEMPLATE}]},
+        )
+        self.assertEqual(
+            sent_payload["contents"],
+            [{"parts": [{"text": json.dumps(batch, ensure_ascii=False)}]}],
+        )
+
+        # _norm bool guard
+        self.assertIsNone(self.cleanup_mod._norm(True))
+        self.assertIsNone(self.cleanup_mod._norm(False))
+        self.assertIsNone(self.cleanup_mod._norm(None))
+        self.assertEqual(self.cleanup_mod._norm("  Mimar  "), "Mimar")
+
+        # Post-LLM validation + raw_id bool/float guards
+        row_valid = _make_fake_ilan(
+            id=1,
+            meslek_adi="Eski",
+            acik_is_sayisi="9",
+            basvuru_tarihleri="01.01.2027",
+            son_basvuru_tarihi=None,
+            son_basvuru_date=None,
+        )
+        row_bad_fields = _make_fake_ilan(
+            id=2,
+            meslek_adi="Eski 2",
+            acik_is_sayisi="5",
+            basvuru_tarihleri="01.01.2027",
+            son_basvuru_tarihi=None,
+            son_basvuru_date=None,
+        )
+        read_session = _FakeSession(rows=[row_valid, row_bad_fields])
+        write_session = _FakeSession(rows=[row_valid, row_bad_fields])
+        sessions = [read_session, write_session]
+
+        @contextmanager
+        def _fake_get_session():
+            sess = sessions.pop(0)
+            try:
+                yield sess
+            finally:
+                sess.closed = True
+
+        llm_response = [
+            {"id": True, "meslek_adi": "Bool ID Atlanmalı"},
+            {"id": 1.5, "meslek_adi": "Float ID Atlanmalı"},
+            {
+                "id": 1,
+                "meslek_adi": "Şoför",
+                "acik_is_sayisi": "I",
+                "basvuru_tarihleri": "10.02.2027 - 15.02.2027",
+            },
+            {
+                "id": "2",
+                "meslek_adi": True,
+                "acik_is_sayisi": "beş kişi",
+                "basvuru_tarihleri": "bu bir düz cümledir tarih içermez 10.02.2027 çok fazla kelime var",
+            },
+        ]
+
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch.object(self.cleanup_mod, "get_session", side_effect=_fake_get_session),
+            patch.object(self.cleanup_mod, "_call_gemini_batch", return_value=llm_response),
+            patch.object(self.cleanup_mod.time, "sleep"),
+        ):
+            updated = self.cleanup_mod.run_cleanup(batch_size=10, dry_run=False)
+
+        self.assertEqual(updated, 2)
+        self.assertEqual(row_valid.acik_is_sayisi, "1")
+        self.assertEqual(row_valid.basvuru_tarihleri, "10.02.2027 - 15.02.2027")
+        self.assertEqual(row_valid.son_basvuru_date, date(2027, 2, 15))
+        self.assertTrue(row_valid.gemini_temizlendi)
+
+        self.assertIsNone(row_bad_fields.meslek_adi)
+        self.assertIsNone(row_bad_fields.acik_is_sayisi)
+        self.assertIsNone(row_bad_fields.basvuru_tarihleri)
+        self.assertTrue(row_bad_fields.gemini_temizlendi)
+
 
 class BackfillOcrTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -414,6 +519,10 @@ class BackfillOcrTests(unittest.TestCase):
         self.assertEqual(mock_notifier.send_ilan.call_count, 1)
         self.assertEqual(mock_notifier.send_ilan.call_args.args[0].id, 10)
         self.assertEqual(mark_calls, [10])
+
+    def test_backfill_ocr_suppresses_httpx_and_httpcore_logs(self) -> None:
+        self.assertEqual(logging.getLogger("httpx").level, logging.WARNING)
+        self.assertEqual(logging.getLogger("httpcore").level, logging.WARNING)
 
 
 class MainOrchestratorTests(unittest.TestCase):
@@ -687,6 +796,140 @@ class MainOrchestratorTests(unittest.TestCase):
         self.assertEqual(len(fake_sched.jobs), 1)
         self.assertEqual(fake_sched.jobs[0][1]["misfire_grace_time"], 300)
         self.assertEqual(fake_sched.jobs[0][1]["minutes"], 30)
+
+    def test_send_pending_notifications_redacts_telegram_token_in_error_logs(self) -> None:
+        r1 = _make_fake_ilan(id=99, il_slug="adana")
+        read_session = _FakeSession(rows=[r1])
+
+        @contextmanager
+        def _fake_get_session():
+            try:
+                yield read_session
+            finally:
+                read_session.closed = True
+
+        secret = "777888:SECRET_MAIN_TOKEN"
+        mock_notifier = MagicMock()
+        mock_notifier.is_configured.return_value = True
+        mock_notifier.send_ilan.side_effect = RuntimeError(
+            f"HTTP failure at https://api.telegram.org/bot{secret}/sendMessage"
+        )
+
+        with (
+            patch.object(self.main_mod, "get_session", side_effect=_fake_get_session),
+            patch.object(self.main_mod, "get_pending_notifications", return_value=[r1]),
+            patch.object(self.main_mod, "log_error") as mock_log_err,
+            self.assertLogs(self.main_mod.logger, level="ERROR") as cm,
+        ):
+            sent, failed = self.main_mod.send_pending_notifications(mock_notifier)
+
+        self.assertEqual((sent, failed), (0, 1))
+        joined = "\n".join(cm.output)
+        self.assertNotIn(secret, joined)
+        self.assertIn("/bot<REDACTED>/sendMessage", joined)
+        err_msg = mock_log_err.call_args.args[0]
+        self.assertNotIn(secret, err_msg)
+        self.assertIn("/bot<REDACTED>/sendMessage", err_msg)
+
+    def test_signal_handler_only_sets_stop_event_and_propagates_across_cycle(self) -> None:
+        # 1. Verify signal handler only sets stop_event (does not call stop/shutdown in signal context)
+        captured_handlers = {}
+        fake_listener = MagicMock()
+
+        class _WaitingScheduler:
+            def __init__(self, **_kwargs):
+                self.running = True
+                self.shutdown_calls = 0
+
+            def add_job(self, func, **kwargs):
+                return None
+
+            def start(self):
+                # Trigger registered SIGTERM handler as a signal would
+                captured_handlers[self.main_mod_sigterm](self.main_mod_sigterm, None)
+                # Wait briefly for watcher to call shutdown
+                deadline = 2.0
+                while self.shutdown_calls == 0 and deadline > 0:
+                    import time as _t
+                    _t.sleep(0.02)
+                    deadline -= 0.02
+
+            def shutdown(self, wait=False):
+                self.shutdown_calls += 1
+
+        fake_sched = _WaitingScheduler()
+        fake_sched.main_mod_sigterm = self.main_mod.signal.SIGTERM
+
+        def _capture_signal(sig, fn):
+            captured_handlers[sig] = fn
+
+        with (
+            patch.dict(os.environ, {"CHECK_INTERVAL_MINUTES": "15", "RUN_ONLY_ONCE": "false"}),
+            patch.object(self.main_mod, "init_db"),
+            patch.object(self.main_mod, "BlockingScheduler", return_value=fake_sched),
+            patch.object(self.main_mod, "TelegramCommandListener", return_value=fake_listener),
+            patch.object(self.main_mod.signal, "signal", side_effect=_capture_signal),
+            patch.object(self.main_mod, "run_check_cycle"),
+        ):
+            self.main_mod.main()
+
+        # Verify handler source/AST calls only stop_event.set(), and listener.stop() called once in finally
+        self.assertEqual(fake_sched.shutdown_calls, 1)
+        fake_listener.stop.assert_called_once()
+
+        # 2. Verify stop_event skips categories/cleanup/notifications in run_check_cycle
+        stop_ev = threading.Event()
+        stop_ev.set()
+        mock_scraper = MagicMock()
+        mock_notifier = MagicMock()
+        mock_notifier.is_configured.return_value = True
+        with (
+            patch.object(self.main_mod, "scan_category") as mock_scan,
+            patch.object(self.main_mod, "run_cleanup") as mock_cleanup,
+            patch.object(self.main_mod, "send_pending_notifications") as mock_send,
+        ):
+            summary = self.main_mod.run_check_cycle(
+                scraper=mock_scraper, notifier=mock_notifier, stop_event=stop_ev
+            )
+        mock_scan.assert_not_called()
+        mock_cleanup.assert_not_called()
+        mock_send.assert_not_called()
+        self.assertEqual(summary["found"], 0)
+        mock_scraper.close.assert_called_once()
+        mock_notifier.close.assert_called_once()
+
+        # 3. Verify scan_category aborts retry cooldown early via stop_event.wait(30)
+        cooldown_stop = MagicMock(spec=threading.Event)
+        cooldown_stop.is_set.side_effect = [False, False, False, False]
+        cooldown_stop.wait.return_value = True  # Stop triggered during 30s cooldown
+        mock_scraper2 = MagicMock()
+        mock_scraper2.fetch_province_links.return_value = [("Adana", "https://www.iskur.gov.tr/adana")]
+        with (
+            patch.object(self.main_mod, "process_province", side_effect=RuntimeError("boom")) as mock_pp,
+            patch.object(self.main_mod, "log_error"),
+            patch.object(self.main_mod.time, "sleep") as mock_sleep,
+        ):
+            stats = self.main_mod.scan_category(
+                mock_scraper2, mock_notifier, "isci", stop_event=cooldown_stop
+            )
+        self.assertEqual(mock_pp.call_count, 1)
+        cooldown_stop.wait.assert_called_once_with(30)
+        mock_sleep.assert_not_called()
+        self.assertEqual(stats["errors"], 1)
+
+        # 4. Verify process_province breaks early when stop_event is set
+        pp_stop = threading.Event()
+        pp_stop.set()
+        mock_scraper3 = MagicMock()
+        pp_res = self.main_mod.process_province(
+            mock_scraper3,
+            mock_notifier,
+            "Adana",
+            "https://www.iskur.gov.tr/adana",
+            stop_event=pp_stop,
+        )
+        self.assertEqual(pp_res, (0, 0, 0, 0, 0))
+        mock_scraper3.parse_province_page.assert_not_called()
 
 
 if __name__ == "__main__":

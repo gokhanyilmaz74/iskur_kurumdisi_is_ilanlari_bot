@@ -7,13 +7,21 @@ from typing import Optional
 import httpx
 
 from src.database import Ilan
-from src.text_utils import clean_kurum_adi, tr_title_case, tr_upper
+from src.text_utils import clean_kurum_adi, redact_telegram_token, tr_title_case, tr_upper
 
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 _TRANSIENT_STATUS_CODES = (500, 502, 503, 504)
 _MAX_MESSAGE_CHARS = 4000
+_MAX_TELEGRAM_UTF16 = 4096
+
+
+def _utf16_len(text: str) -> int:
+    """Return string length in UTF-16 code units as counted by Telegram Bot API."""
+    return len(text.encode("utf-16-le")) // 2
 
 
 class _TransientTelegramError(Exception):
@@ -48,20 +56,20 @@ def _extract_retry_after(resp: httpx.Response) -> Optional[float]:
 def _fit_html_escaped(raw_text: str, budget: int) -> str:
     """
     Truncate raw unescaped text before calling html.escape() so that the
-    escaped output fits within `budget` characters without ever splitting
-    HTML entities or tags.
+    escaped output fits within `budget` UTF-16 code units without ever splitting
+    HTML entities, tags, or surrogate pairs.
     """
     if budget <= 0:
         return ""
     escaped = html.escape(raw_text)
-    if len(escaped) <= budget:
+    if _utf16_len(escaped) <= budget:
         return escaped
 
     if budget <= 3:
         lo, hi = 0, len(raw_text)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if len(html.escape(raw_text[:mid])) <= budget:
+            if _utf16_len(html.escape(raw_text[:mid])) <= budget:
                 lo = mid
             else:
                 hi = mid - 1
@@ -71,19 +79,19 @@ def _fit_html_escaped(raw_text: str, budget: int) -> str:
     while lo < hi:
         mid = (lo + hi + 1) // 2
         candidate = raw_text[:mid].rstrip() + "..."
-        if len(html.escape(candidate)) <= budget:
+        if _utf16_len(html.escape(candidate)) <= budget:
             lo = mid
         else:
             hi = mid - 1
 
     if lo == 0:
-        return "..." if len("...") <= budget else ""
+        return "..." if _utf16_len("...") <= budget else ""
 
     result = html.escape(raw_text[:lo].rstrip() + "...")
-    while len(result) > budget and lo > 0:
+    while _utf16_len(result) > budget and lo > 0:
         lo -= 1
         result = html.escape(raw_text[:lo].rstrip() + "...") if lo > 0 else "..."
-    return result if len(result) <= budget else ""
+    return result if _utf16_len(result) <= budget else ""
 
 
 class TelegramNotifier:
@@ -104,11 +112,13 @@ class TelegramNotifier:
 
     def format_ilan_caption(self, ilan: Ilan) -> str:
         ilan_turu = getattr(ilan, "ilan_turu", "isci") or "isci"
-        il = html.escape(getattr(ilan, "il", None) or "-")
+        il_raw = getattr(ilan, "il", None) or "-"
+        il = _fit_html_escaped(il_raw, 100)
         ilce_raw = getattr(ilan, "ilce", None)
-        ilce = html.escape(ilce_raw) if ilce_raw else None
+        ilce = _fit_html_escaped(ilce_raw, 100) if ilce_raw else None
         kurum_raw = clean_kurum_adi(getattr(ilan, "kurum_adi", None) or getattr(ilan, "baslik", None))
-        url = html.escape(getattr(ilan, "pdf_url", None) or "")
+        url_raw = getattr(ilan, "pdf_url", None) or ""
+        url = html.escape(url_raw)
 
         raw_meslek = getattr(ilan, "meslek_adi", None) or ""
         if raw_meslek:
@@ -117,14 +127,16 @@ class TelegramNotifier:
                 raw_meslek = tr_title_case(raw_meslek) or raw_meslek
         kadro_raw = raw_meslek or "Belirtilmemiş"
 
-        alim_sayisi = html.escape(getattr(ilan, "acik_is_sayisi", None) or "Belirtilmemiş")
-        basvuru_tarih = html.escape(
+        alim_raw = getattr(ilan, "acik_is_sayisi", None) or "Belirtilmemiş"
+        alim_sayisi = _fit_html_escaped(alim_raw, 100)
+        basvuru_raw = (
             getattr(ilan, "basvuru_tarihleri", None)
             or getattr(ilan, "son_basvuru_tarihi", None)
             or "Belirtilmemiş"
         )
+        basvuru_tarih = _fit_html_escaped(basvuru_raw, 200)
         kpss_raw = getattr(ilan, "kpss_bilgisi", None)
-        kpss = html.escape(kpss_raw) if kpss_raw else None
+        kpss = _fit_html_escaped(kpss_raw, 200) if kpss_raw else None
 
         if ilan_turu == "memur":
             header = "🏛 <b>İŞKUR Kamu Memur Alım İlanı</b>"
@@ -139,39 +151,99 @@ class TelegramNotifier:
             else "📌 <b>Kadro / Pozisyon:</b> "
         )
 
+        link_line = f'🔗 <b>İlan Bağlantısı:</b> <a href="{url}">İlan Bağlantısı</a>'
         footer_lines = [f"👥 <b>Alım Sayısı:</b> {alim_sayisi}"]
         if ilan_turu == "memur" and kpss:
             footer_lines.append(f"🎓 <b>KPSS:</b> {kpss}")
         footer_lines.append(f"📅 <b>Başvuru Tarihleri:</b> {basvuru_tarih}")
-        footer_lines.append(f'🔗 <b>İlan Bağlantısı:</b> <a href="{url}">İlan Bağlantısı</a>')
+        footer_lines.append(link_line)
 
         fixed_text = "\n".join([header, il_line, kurum_prefix, kadro_prefix] + footer_lines)
-        budget = max(0, _MAX_MESSAGE_CHARS - len(fixed_text))
+        budget = max(0, _MAX_MESSAGE_CHARS - _utf16_len(fixed_text))
 
         kurum = html.escape(kurum_raw)
         kadro = html.escape(kadro_raw)
+        kurum_u16 = _utf16_len(kurum)
+        kadro_u16 = _utf16_len(kadro)
 
-        if len(kurum) + len(kadro) > budget:
-            if len(kurum) > budget // 2 and len(kadro) > budget // 2:
+        if kurum_u16 + kadro_u16 > budget:
+            if kurum_u16 > budget // 2 and kadro_u16 > budget // 2:
                 kurum_budget = budget // 2
                 kurum = _fit_html_escaped(kurum_raw, kurum_budget)
-                kadro = _fit_html_escaped(kadro_raw, max(0, budget - len(kurum)))
-            elif len(kurum) > budget - min(len(kadro), 200):
-                kadro_target = min(len(kadro), max(budget // 2, 100) if budget >= 200 else budget // 2)
+                kadro = _fit_html_escaped(kadro_raw, max(0, budget - _utf16_len(kurum)))
+            elif kurum_u16 > budget - min(kadro_u16, 200):
+                kadro_target = min(kadro_u16, max(budget // 2, 100) if budget >= 200 else budget // 2)
                 kurum_budget = max(0, budget - kadro_target)
                 kurum = _fit_html_escaped(kurum_raw, kurum_budget)
-                kadro = _fit_html_escaped(kadro_raw, max(0, budget - len(kurum)))
+                kadro = _fit_html_escaped(kadro_raw, max(0, budget - _utf16_len(kurum)))
             else:
-                kadro = _fit_html_escaped(kadro_raw, max(0, budget - len(kurum)))
+                kadro = _fit_html_escaped(kadro_raw, max(0, budget - kurum_u16))
 
-        lines = [
-            header,
-            il_line,
-            f"{kurum_prefix}{kurum}",
-            f"{kadro_prefix}{kadro}",
-            *footer_lines,
-        ]
-        return "\n".join(lines)
+        def _assemble(
+            il_val: str,
+            ilce_val: Optional[str],
+            alim_val: str,
+            kpss_val: Optional[str],
+            basvuru_val: str,
+            link_val: str,
+        ) -> str:
+            cur_il_line = f"📍 <b>İl:</b> {il_val}" + (f" / {ilce_val}" if ilce_val else "")
+            cur_footer = [f"👥 <b>Alım Sayısı:</b> {alim_val}"]
+            if ilan_turu == "memur" and kpss_val:
+                cur_footer.append(f"🎓 <b>KPSS:</b> {kpss_val}")
+            cur_footer.append(f"📅 <b>Başvuru Tarihleri:</b> {basvuru_val}")
+            if link_val:
+                cur_footer.append(link_val)
+            return "\n".join(
+                [
+                    header,
+                    cur_il_line,
+                    f"{kurum_prefix}{kurum}",
+                    f"{kadro_prefix}{kadro}",
+                    *cur_footer,
+                ]
+            )
+
+        result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, link_line)
+        if _utf16_len(result) > _MAX_TELEGRAM_UTF16:
+            # Shrink variable fields first if an oversized URL pushes total over 4096 UTF-16 units
+            excess = _utf16_len(result) - _MAX_TELEGRAM_UTF16
+            if excess > 0:
+                basvuru_tarih = _fit_html_escaped(
+                    basvuru_raw, max(0, _utf16_len(basvuru_tarih) - excess)
+                )
+                result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, link_line)
+            if _utf16_len(result) > _MAX_TELEGRAM_UTF16 and kpss:
+                excess = _utf16_len(result) - _MAX_TELEGRAM_UTF16
+                kpss = _fit_html_escaped(kpss_raw, max(0, _utf16_len(kpss) - excess)) or None
+                result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, link_line)
+            if _utf16_len(result) > _MAX_TELEGRAM_UTF16:
+                excess = _utf16_len(result) - _MAX_TELEGRAM_UTF16
+                alim_sayisi = _fit_html_escaped(
+                    alim_raw, max(0, _utf16_len(alim_sayisi) - excess)
+                )
+                result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, link_line)
+            if _utf16_len(result) > _MAX_TELEGRAM_UTF16 and ilce:
+                excess = _utf16_len(result) - _MAX_TELEGRAM_UTF16
+                ilce = _fit_html_escaped(ilce_raw, max(0, _utf16_len(ilce) - excess)) or None
+                result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, link_line)
+            if _utf16_len(result) > _MAX_TELEGRAM_UTF16:
+                excess = _utf16_len(result) - _MAX_TELEGRAM_UTF16
+                il = _fit_html_escaped(il_raw, max(0, _utf16_len(il) - excess))
+                result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, link_line)
+            if _utf16_len(result) > _MAX_TELEGRAM_UTF16:
+                # Extraordinarily long URL: replace <a> link with truncated plain URL or omit link line
+                base_no_link = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, "")
+                plain_prefix = "🔗 <b>İlan Bağlantısı:</b> "
+                rem = _MAX_TELEGRAM_UTF16 - _utf16_len(base_no_link) - 1 - _utf16_len(plain_prefix)
+                if rem > 10:
+                    fitted_url = _fit_html_escaped(url_raw, rem)
+                    new_link = f"{plain_prefix}{fitted_url}" if fitted_url else ""
+                    result = _assemble(il, ilce, alim_sayisi, kpss, basvuru_tarih, new_link)
+                else:
+                    result = base_no_link
+
+        return result
 
     def _format_caption(self, ilan: Ilan) -> str:
         return self.format_ilan_caption(ilan)
@@ -205,7 +277,7 @@ class TelegramNotifier:
                     attempt,
                     max_attempts,
                     delay,
-                    exc,
+                    redact_telegram_token(str(exc)),
                 )
                 time.sleep(delay)
         raise RuntimeError("Telegram gönderim döngüsü beklenmedik şekilde sonlandı")
@@ -242,10 +314,14 @@ class TelegramNotifier:
                 "Telegram API hatası (id=%s): HTTP %s — %s",
                 ilan.id,
                 resp.status_code,
-                resp.text[:300],
+                redact_telegram_token(resp.text[:300]),
             )
             return False
 
         except Exception as exc:
-            logger.exception("Telegram gönderimi sırasında hata (id=%s): %s", ilan.id, exc)
+            logger.error(
+                "Telegram gönderimi sırasında hata (id=%s): %s",
+                ilan.id,
+                redact_telegram_token(str(exc)),
+            )
             return False

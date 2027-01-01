@@ -171,6 +171,48 @@ class DatabaseUnitTests(unittest.TestCase):
         self.assertEqual(ilan.il_slug, "sanliurfa")
         self.assertEqual(ilan.son_basvuru_date, date(2027, 1, 10))
 
+    def test_log_error_redacts_telegram_token_in_db_and_fallback_warning(self) -> None:
+        captured_entries = []
+
+        class _FakeLogSession:
+            def add(self, entry):
+                captured_entries.append(entry)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        secret_token = "123456:SECRET_BOT_TOKEN"
+        with patch.object(self.db, "get_session", return_value=_FakeLogSession()):
+            self.db.log_error(
+                f"HTTP error at https://api.telegram.org/bot{secret_token}/sendMessage",
+                url=f"https://api.telegram.org/bot{secret_token}/getUpdates?offset=1",
+                il="Ankara",
+            )
+
+        self.assertEqual(len(captured_entries), 1)
+        entry = captured_entries[0]
+        self.assertNotIn(secret_token, entry.hata_mesaji)
+        self.assertIn("/bot<REDACTED>/sendMessage", entry.hata_mesaji)
+        self.assertNotIn(secret_token, entry.url)
+        self.assertIn("/bot<REDACTED>/getUpdates?offset=1", entry.url)
+
+        with patch.object(
+            self.db,
+            "get_session",
+            side_effect=RuntimeError(
+                f"DB down while logging https://api.telegram.org/bot{secret_token}/sendMessage"
+            ),
+        ):
+            with self.assertLogs(self.db.logger, level="WARNING") as cm:
+                self.db.log_error("hata")
+
+        joined_logs = "\n".join(cm.output)
+        self.assertNotIn(secret_token, joined_logs)
+        self.assertIn("/bot<REDACTED>/sendMessage", joined_logs)
+
 
 @unittest.skipUnless(has_module("sqlalchemy"), "SQLAlchemy required for live SQLite round-trip tests")
 class DatabaseSQLiteIntegrationTests(unittest.TestCase):

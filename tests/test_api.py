@@ -135,14 +135,32 @@ class ApiUnitTests(unittest.TestCase):
         self.assertEqual(res, [])
         db.execute.assert_not_called()
 
-    def test_get_ilan_404_when_missing(self) -> None:
+    def test_get_ilan_404_when_missing_and_path_bounds_configured(self) -> None:
         db = MagicMock()
         db.get.return_value = None
         with self.assertRaises(self.fastapi.HTTPException) as ctx:
             self.api_mod.get_ilan(999, db=db)
         self.assertEqual(ctx.exception.status_code, 404)
 
-    def test_list_loglar_fail_closed_auth(self) -> None:
+        api_path = Path(__file__).resolve().parent.parent / "src" / "api.py"
+        tree = ast.parse(api_path.read_text(encoding="utf-8"))
+        get_ilan_fn = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "get_ilan"
+        )
+        ilan_id_default = get_ilan_fn.args.defaults[0]
+        self.assertIsInstance(ilan_id_default, ast.Call)
+        self.assertEqual(getattr(ilan_id_default.func, "id", None), "Path")
+        kw_map = {
+            kw.arg: ast.literal_eval(kw.value)
+            for kw in ilan_id_default.keywords
+            if kw.arg is not None
+        }
+        self.assertEqual(kw_map.get("ge"), 1)
+        self.assertEqual(kw_map.get("le"), 2147483647)
+
+    def test_list_loglar_fail_closed_auth_and_non_ascii_returns_403(self) -> None:
         db = MagicMock()
         db.execute.return_value.scalars.return_value.all.return_value = ["log1"]
 
@@ -160,12 +178,21 @@ class ApiUnitTests(unittest.TestCase):
                 self.api_mod.list_loglar(limit=10, x_api_key="wrong", db=db)
             self.assertEqual(ctx_wrong.exception.status_code, 403)
 
+            with self.assertRaises(self.fastapi.HTTPException) as ctx_non_ascii:
+                self.api_mod.list_loglar(limit=10, x_api_key="şifre-çğıöşü", db=db)
+            self.assertEqual(ctx_non_ascii.exception.status_code, 403)
+
             rows = self.api_mod.list_loglar(limit=10, x_api_key="super-secret-key", db=db)
             self.assertEqual(rows, ["log1"])
 
+        with patch.dict(os.environ, {"ADMIN_API_KEY": "gizli-anahtar-ş"}):
+            rows_utf8 = self.api_mod.list_loglar(limit=10, x_api_key="gizli-anahtar-ş", db=db)
+            self.assertEqual(rows_utf8, ["log1"])
+
     def test_security_headers_middleware(self) -> None:
-        async def _call() -> object:
+        async def _call(path: str) -> object:
             req = self.fastapi.Request()
+            req.url = SimpleNamespace(path=path)
             resp_obj = SimpleNamespace(headers={})
 
             async def _next(_req):
@@ -173,10 +200,16 @@ class ApiUnitTests(unittest.TestCase):
 
             return await self.api_mod.add_security_headers(req, _next)
 
-        resp = asyncio.run(_call())
-        self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
-        self.assertEqual(resp.headers["X-Frame-Options"], "DENY")
-        self.assertEqual(resp.headers["Referrer-Policy"], "strict-origin-when-cross-origin")
+        resp_health = asyncio.run(_call("/health"))
+        self.assertEqual(resp_health.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(resp_health.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(resp_health.headers["Referrer-Policy"], "strict-origin-when-cross-origin")
+        self.assertNotIn("Cache-Control", resp_health.headers)
+
+        resp_loglar = asyncio.run(_call("/loglar"))
+        self.assertEqual(resp_loglar.headers["Cache-Control"], "no-store")
+        resp_loglar_slash = asyncio.run(_call("/loglar/"))
+        self.assertEqual(resp_loglar_slash.headers["Cache-Control"], "no-store")
 
 
 @unittest.skipUnless(
@@ -274,13 +307,21 @@ class ApiIntegrationTests(unittest.TestCase):
 
         r_404 = self.client.get("/ilanlar/999999")
         self.assertEqual(r_404.status_code, 404)
+        self.assertEqual(self.client.get("/ilanlar/0").status_code, 422)
+        self.assertEqual(self.client.get("/ilanlar/2147483648").status_code, 422)
 
         with patch.dict(os.environ, {"ADMIN_API_KEY": "test-secret"}):
-            self.assertEqual(self.client.get("/loglar").status_code, 403)
-            self.assertEqual(
-                self.client.get("/loglar", headers={"X-API-Key": "test-secret"}).status_code,
-                200,
-            )
+            r_unauth = self.client.get("/loglar")
+            self.assertEqual(r_unauth.status_code, 403)
+            self.assertEqual(r_unauth.headers.get("cache-control"), "no-store")
+
+            r_non_ascii = self.client.get("/loglar", headers={"X-API-Key": "şifre-çğıöşü"})
+            self.assertEqual(r_non_ascii.status_code, 403)
+            self.assertEqual(r_non_ascii.headers.get("cache-control"), "no-store")
+
+            r_auth = self.client.get("/loglar", headers={"X-API-Key": "test-secret"})
+            self.assertEqual(r_auth.status_code, 200)
+            self.assertEqual(r_auth.headers.get("cache-control"), "no-store")
 
 
 if __name__ == "__main__":

@@ -308,6 +308,7 @@ def _build_fastapi_stubs() -> Dict[str, types.ModuleType]:
     root.Request = Request  # type: ignore[attr-defined]
     root.Depends = lambda dep=None: dep  # type: ignore[attr-defined]
     root.Header = lambda default=None, **kwargs: default  # type: ignore[attr-defined]
+    root.Path = lambda default=None, **kwargs: default  # type: ignore[attr-defined]
     root.Query = lambda default=None, **kwargs: default  # type: ignore[attr-defined]
     tc_mod.TestClient = TestClient  # type: ignore[attr-defined]
     root.testclient = tc_mod  # type: ignore[attr-defined]
@@ -568,6 +569,8 @@ def _build_sqlalchemy_stubs() -> Dict[str, types.ModuleType]:
             return types.SimpleNamespace(
                 all=lambda: [],
                 first=lambda: None,
+                scalar=lambda: None,
+                scalar_one=lambda: None,
                 scalars=lambda: types.SimpleNamespace(all=lambda: []),
                 scalar_one_or_none=lambda: None,
             )

@@ -8,7 +8,5 @@ python-dotenv==1.2.5
 pymupdf==1.24.14
 pytesseract==0.3.13
 Pillow==13.0.0
-fastapi==0.170.9
-uvicorn[standard]==0.34.0
 pydantic>=2.7.0,<3.0.0
 tzdata>=2024.1

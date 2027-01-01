@@ -17,7 +17,7 @@ from src.domain import (
     slugify_tr,
     today_tr,
 )
-from src.text_utils import clean_kurum_adi, tr_lower, tr_title_case, tr_upper
+from src.text_utils import clean_kurum_adi, redact_telegram_token, tr_lower, tr_title_case, tr_upper
 
 
 class DomainModuleTests(unittest.TestCase):
@@ -190,6 +190,29 @@ class TextUtilsTests(unittest.TestCase):
         self.assertEqual(
             clean_kurum_adi("Boğaziçi Üniversitesi Rektörlüğü"),
             "Boğaziçi Üniversitesi Rektörlüğü",
+        )
+
+    def test_redact_telegram_token(self) -> None:
+        self.assertEqual(redact_telegram_token(None), "")
+        self.assertEqual(redact_telegram_token(""), "")
+        self.assertEqual(
+            redact_telegram_token("https://api.telegram.org/bot123456:ABC-xyz_9/sendMessage"),
+            "https://api.telegram.org/bot<REDACTED>/sendMessage",
+        )
+        self.assertEqual(
+            redact_telegram_token(
+                "RequestError for url 'https://api.telegram.org/bot999:tok/getUpdates?offset=5'"
+            ),
+            "RequestError for url 'https://api.telegram.org/bot<REDACTED>/getUpdates?offset=5'",
+        )
+        multi = (
+            "first=https://api.telegram.org/bot111:AAA/sendMessage "
+            "second=https://api.telegram.org/bot222:BBB/getUpdates"
+        )
+        self.assertEqual(
+            redact_telegram_token(multi),
+            "first=https://api.telegram.org/bot<REDACTED>/sendMessage "
+            "second=https://api.telegram.org/bot<REDACTED>/getUpdates",
         )
 
 

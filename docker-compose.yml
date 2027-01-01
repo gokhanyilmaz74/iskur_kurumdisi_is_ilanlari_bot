@@ -75,6 +75,14 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-iskur_db}
       POSTGRES_HOST: ${POSTGRES_HOST:-db}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+    # GÜVENLİK NOTU / SECURITY NOTE:
+    # - 8000:8000 portu LAN / harici Nginx Proxy Manager (NPM) ters vekil erişimi için kasıtlı olarak bağlanmıştır.
+    #   (Port 8000:8000 is intentionally bound for LAN / external Nginx Proxy Manager reverse-proxy access.)
+    # - Linux sunucularda Docker'ın DOCKER zinciri ufw kurallarını atlar; TCP 8000 erişimini yalnızca NPM / güvenilen LAN IP'si ile
+    #   sınırlamak için ana makinede DOCKER-USER iptables kuralı uygulayın.
+    #   (On Linux hosts, Docker's DOCKER chain bypasses ufw; restrict TCP 8000 via host DOCKER-USER iptables rules to the NPM / trusted LAN IP only.)
+    # - X-API-Key (GET /loglar) bilgisinin düz metin HTTP üzerinden gönderilmemesi için dış erişimde TLS (HTTPS) sonlandırmasını mutlaka NPM üzerinde yapın.
+    #   (Always terminate TLS/HTTPS at NPM before external exposure so X-API-Key is never sent over plaintext HTTP.)
     ports:
       - "8000:8000"
     logging:

@@ -15,7 +15,7 @@ from sqlalchemy import or_, select
 load_dotenv()
 
 from src.database import Ilan, get_session, init_db  # noqa: E402
-from src.domain import compute_son_basvuru_date  # noqa: E402
+from src.domain import compute_son_basvuru_date, parse_deadline_date  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -89,9 +89,9 @@ def _call_gemini_batch(
     client: Optional[httpx.Client] = None,
 ) -> List[dict]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    prompt = PROMPT_TEMPLATE + json.dumps(batch_items, ensure_ascii=False)
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "systemInstruction": {"parts": [{"text": PROMPT_TEMPLATE}]},
+        "contents": [{"parts": [{"text": json.dumps(batch_items, ensure_ascii=False)}]}],
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
@@ -162,7 +162,7 @@ def _call_gemini_batch(
 
 
 def _norm(val: Any) -> Optional[str]:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     s = str(val).strip()
     return s if s and s.lower() != "null" else None
@@ -271,9 +271,13 @@ def run_cleanup(
                 if not isinstance(item, dict):
                     continue
                 raw_id = item.get("id")
-                try:
-                    row_id = int(raw_id)
-                except (TypeError, ValueError):
+                if isinstance(raw_id, bool):
+                    continue
+                if isinstance(raw_id, int):
+                    row_id = raw_id
+                elif isinstance(raw_id, str) and raw_id.strip().isdigit():
+                    row_id = int(raw_id.strip())
+                else:
                     continue
                 if row_id not in chunk_by_id or row_id in seen_ids:
                     continue
@@ -311,10 +315,21 @@ def run_cleanup(
 
                 if new_meslek and len(new_meslek) > 500:
                     new_meslek = new_meslek[:500]
-                if new_sayi and len(new_sayi) > 50:
-                    new_sayi = new_sayi[:50]
-                if new_tarih and len(new_tarih) > 120:
-                    new_tarih = new_tarih[:120]
+                if new_sayi is not None:
+                    if new_sayi in ("ı", "l", "I"):
+                        new_sayi = "1"
+                    elif not re.fullmatch(r"\d{1,5}", new_sayi):
+                        new_sayi = None
+                if new_tarih is not None:
+                    if len(new_tarih) > 120:
+                        new_tarih = new_tarih[:120]
+                    alpha_words = [
+                        w
+                        for w in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", new_tarih)
+                        if len(w) > 2
+                    ]
+                    if parse_deadline_date(new_tarih) is None or len(alpha_words) > 4:
+                        new_tarih = None
 
                 diffs = []
                 if new_meslek != snap["meslek_adi"]:
