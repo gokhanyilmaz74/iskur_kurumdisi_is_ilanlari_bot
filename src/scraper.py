@@ -1,11 +1,11 @@
+from contextlib import contextmanager
 import logging
 import os
 import random
 import re
 import time
-import unicodedata
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -17,14 +17,24 @@ from tenacity import (
     wait_exponential,
 )
 
-from src.database import compute_url_hash
+from src.domain import compute_url_hash, slugify_city, slugify_tr
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.iskur.gov.tr"
 LISTING_URL = "https://www.iskur.gov.tr/ilanlar/kurumdisi-kamu-isci-alim-ilanlari/"
 MEMUR_LISTING_URL = "https://www.iskur.gov.tr/ilanlar/kamu-memur-alim-ilanlari/"
+
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "/app/downloads"))
+_INITIAL_DOWNLOAD_DIR = DOWNLOAD_DIR
+
+MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024)))
+_INITIAL_MAX_PDF_BYTES = MAX_PDF_BYTES
+
+ALLOWED_HOSTS = ("iskur.gov.tr",)
+TRANSIENT_HTTP_STATUSES = (429, 500, 502, 503, 504)
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+MAX_REDIRECT_HOPS = 5
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -33,48 +43,23 @@ USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0",
 ]
 
-TURKISH_CHAR_MAP = str.maketrans(
-    {
-        "ç": "c",
-        "Ç": "C",
-        "ğ": "g",
-        "Ğ": "G",
-        "ı": "i",
-        "İ": "I",
-        "ö": "o",
-        "Ö": "O",
-        "ş": "s",
-        "Ş": "S",
-        "ü": "u",
-        "Ü": "U",
-    }
-)
+
+def get_download_dir() -> Path:
+    """Return active download directory, honoring both module overrides and runtime env."""
+    if DOWNLOAD_DIR != _INITIAL_DOWNLOAD_DIR:
+        return Path(DOWNLOAD_DIR)
+    return Path(os.getenv("DOWNLOAD_DIR", "/app/downloads"))
 
 
-def slugify_tr(text: str, max_len: int = 80) -> str:
-    """Convert Turkish text to a safe ASCII filename/directory slug."""
-    text = text.translate(TURKISH_CHAR_MAP)
-    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    text = text.lower().strip()
-    text = re.sub(r"[^a-z0-9]+", "_", text)
-    text = text.strip("_")
-    if not text:
-        text = "ilan"
-    return text[:max_len].strip("_")
-
-
-def build_headers(referer: Optional[str] = None) -> Dict[str, str]:
-    # Full browser headers are required; iskur.gov.tr WAF rejects bare User-Agents
-    headers = {
-        "User-Agent": random.choice(USER_AGENTS),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
-        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
-    }
-    if referer:
-        headers["Referer"] = referer
-    return headers
+def get_max_pdf_bytes() -> int:
+    """Return active max PDF byte cap, honoring both module overrides and runtime env."""
+    if MAX_PDF_BYTES != _INITIAL_MAX_PDF_BYTES:
+        return int(MAX_PDF_BYTES)
+    raw = os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024))
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 25 * 1024 * 1024
 
 
 def polite_sleep(min_s: float = 2.0, max_s: float = 5.0) -> None:
@@ -83,8 +68,19 @@ def polite_sleep(min_s: float = 2.0, max_s: float = 5.0) -> None:
     time.sleep(delay)
 
 
-MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024)))
-ALLOWED_HOSTS = ("iskur.gov.tr",)
+def _get_header(headers: object, name: str) -> str:
+    """Case-insensitive header lookup compatible with httpx.Headers and plain dicts."""
+    if not headers:
+        return ""
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+        lower_name = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == lower_name:
+                return str(v)
+    return ""
 
 
 def _validate_iskur_url(url: str) -> None:
@@ -101,8 +97,24 @@ class WafBlockedError(Exception):
     """Raised when İŞKUR WAF/server rejects or temporarily blocks a request."""
 
 
+class _TransientHttpError(Exception):
+    """Raised for transient HTTP status codes (429, 5xx) that should be retried."""
+
+    def __init__(self, status_code: int, url: str) -> None:
+        super().__init__(f"Geçici HTTP {status_code}: {url}")
+        self.status_code = status_code
+        self.url = url
+
+
+def _is_waf_html(content_type: str, text_snippet: str) -> bool:
+    if "text/html" not in content_type.lower():
+        return False
+    lowered = text_snippet.lower()
+    return "request rejected" in lowered or "the service is unavailable" in lowered
+
+
 class IskurScraper:
-    """Scraper for İŞKUR Kurumdışı Kamu İşçi Alım İlanları."""
+    """Scraper for İŞKUR Kurumdışı Kamu İşçi & Kamu Memur Alım İlanları."""
 
     def __init__(self, timeout: float = 30.0) -> None:
         self.timeout = timeout
@@ -110,7 +122,7 @@ class IskurScraper:
         self.user_agent = random.choice(USER_AGENTS)
         self.client = httpx.Client(
             timeout=httpx.Timeout(timeout, connect=15.0),
-            follow_redirects=True,
+            follow_redirects=False,
             headers=self._session_headers(),
         )
 
@@ -129,28 +141,77 @@ class IskurScraper:
     def close(self) -> None:
         self.client.close()
 
+    def _resolve_next_redirect(self, current_url: str, resp: httpx.Response) -> str:
+        location = _get_header(resp.headers, "location").strip()
+        if not location:
+            raise ValueError(f"Yönlendirme Location başlığı eksik ({resp.status_code}): {current_url}")
+        next_url = urljoin(current_url, location)
+        _validate_iskur_url(next_url)
+        return next_url
+
+    def _request_with_safe_redirects(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        stream: bool = False,
+    ):
+        """
+        Execute an HTTP request with follow_redirects=False, validating every
+        3xx Location target via _validate_iskur_url before following (max 5 hops).
+        """
+        _validate_iskur_url(url)
+
+        if stream:
+            @contextmanager
+            def _stream_ctx() -> Iterator[httpx.Response]:
+                current_url = url
+                for _ in range(MAX_REDIRECT_HOPS + 1):
+                    with self.client.stream(method, current_url, headers=headers) as resp:
+                        if resp.status_code in REDIRECT_STATUSES:
+                            current_url = self._resolve_next_redirect(current_url, resp)
+                            continue
+                        yield resp
+                        return
+                raise ValueError(f"Çok fazla yönlendirme (>{MAX_REDIRECT_HOPS}): {url}")
+
+            return _stream_ctx()
+
+        current_url = url
+        for _ in range(MAX_REDIRECT_HOPS + 1):
+            if method.upper() == "GET":
+                resp = self.client.get(current_url, headers=headers)
+            elif method.upper() == "POST":
+                resp = self.client.post(current_url, headers=headers)
+            else:
+                raise ValueError(f"Desteklenmeyen HTTP metodu: {method}")
+
+            if resp.status_code in REDIRECT_STATUSES:
+                current_url = self._resolve_next_redirect(current_url, resp)
+                continue
+            return resp
+        raise ValueError(f"Çok fazla yönlendirme (>{MAX_REDIRECT_HOPS}): {url}")
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2, min=2, max=20),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError)),
+        retry=retry_if_exception_type((httpx.RequestError, _TransientHttpError)),
         reraise=True,
     )
     def _fetch(self, url: str, referer: Optional[str] = None) -> httpx.Response:
         headers = self._session_headers(referer=referer)
-        resp = self.client.get(url, headers=headers)
-        if resp.status_code in (429, 500, 502, 503, 504):
+        resp = self._request_with_safe_redirects("GET", url, headers=headers, stream=False)
+        if resp.status_code in TRANSIENT_HTTP_STATUSES:
             logger.warning("Geçici HTTP %s hatası: %s — yeniden denenecek", resp.status_code, url)
-            resp.raise_for_status()
+            raise _TransientHttpError(resp.status_code, url)
         resp.raise_for_status()
 
         # Detect F5/WAF rejection or outage pages that return HTTP 200
-        content_type = resp.headers.get("content-type", "").lower()
-        if "text/html" in content_type:
-            snippet = resp.text[:2000].lower()
-            if "request rejected" in snippet or "the service is unavailable" in snippet:
-                raise WafBlockedError(
-                    f"İŞKUR WAF/sunucu engeli veya geçici kesinti tespit edildi: {url}"
-                )
+        content_type = _get_header(resp.headers, "content-type")
+        if _is_waf_html(content_type, resp.text[:2000]):
+            raise WafBlockedError(
+                f"İŞKUR WAF/sunucu engeli veya geçici kesinti tespit edildi: {url}"
+            )
         return resp
 
     def fetch_province_links(self, listing_url: str = LISTING_URL) -> List[Tuple[str, str]]:
@@ -204,11 +265,15 @@ class IskurScraper:
         # Optional filter via TARGET_CITIES env var (e.g. "adana,ankara")
         raw_targets = os.getenv("TARGET_CITIES", "").strip()
         if raw_targets:
-            allowed = {slugify_tr(c, max_len=40) for c in raw_targets.split(",") if c.strip()}
+            allowed = {
+                slug
+                for c in raw_targets.split(",")
+                if c.strip() and (slug := slugify_city(c, max_len=40)) is not None
+            }
             provinces = [
                 (name, url)
                 for name, url in provinces
-                if slugify_tr(name, max_len=40) in allowed
+                if (p_slug := slugify_city(name, max_len=40)) is not None and p_slug in allowed
             ]
             logger.info("TARGET_CITIES filtresi uygulandı: %s (%d il)", raw_targets, len(provinces))
         else:
@@ -259,6 +324,12 @@ class IskurScraper:
                 continue
 
             pdf_url = urljoin(BASE_URL, file_url)
+            try:
+                _validate_iskur_url(pdf_url)
+            except ValueError as exc:
+                logger.warning("Geçersiz PDF URL'si atlandı (%s): %s", province_name, exc)
+                continue
+
             # Keep isci hashes identical to existing DB rows; namespace memur to prevent cross-category collision
             hash_input = pdf_url if ilan_turu == "isci" else f"{ilan_turu}:{pdf_url}"
             pdf_hash = compute_url_hash(hash_input)
@@ -308,25 +379,80 @@ class IskurScraper:
         logger.info("%s ili için %d ilan ayrıştırıldı.", province_name, len(items))
         return items
 
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=2, min=2, max=20),
+        retry=retry_if_exception_type((httpx.RequestError, _TransientHttpError)),
+        reraise=True,
+    )
+    def _stream_pdf_to_disk(
+        self,
+        pdf_url: str,
+        headers: Dict[str, str],
+        tmp_path: Path,
+        max_pdf_bytes: int,
+    ) -> int:
+        total_bytes = 0
+        try:
+            with self._request_with_safe_redirects("GET", pdf_url, headers=headers, stream=True) as resp:
+                if resp.status_code in TRANSIENT_HTTP_STATUSES:
+                    logger.warning("PDF geçici HTTP %s hatası: %s — yeniden denenecek", resp.status_code, pdf_url)
+                    raise _TransientHttpError(resp.status_code, pdf_url)
+                resp.raise_for_status()
+
+                content_type = _get_header(resp.headers, "content-type")
+                with open(tmp_path, "wb") as f:
+                    first_chunk = True
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        if first_chunk:
+                            snippet = chunk[:2000].decode("utf-8", errors="ignore").lower()
+                            if (
+                                "request rejected" in snippet
+                                or "the service is unavailable" in snippet
+                            ) and ("text/html" in content_type.lower() or not chunk.lstrip().startswith(b"%PDF")):
+                                raise WafBlockedError(
+                                    f"İŞKUR WAF/sunucu engeli veya geçici kesinti tespit edildi: {pdf_url}"
+                                )
+                            if not chunk.lstrip().startswith(b"%PDF"):
+                                raise ValueError(f"İndirilen dosya geçerli bir PDF değil: {pdf_url}")
+                            first_chunk = False
+                        total_bytes += len(chunk)
+                        if total_bytes > max_pdf_bytes:
+                            raise ValueError(f"PDF boyut sınırı ({max_pdf_bytes} byte) aşıldı: {pdf_url}")
+                        f.write(chunk)
+                    if first_chunk:
+                        raise ValueError(f"İndirilen PDF dosyası boş: {pdf_url}")
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+        return total_bytes
+
     def download_pdf(self, ilan: Dict, referer: Optional[str] = None) -> str:
         """
         Download a PDF file into /app/downloads/<il>/<safe_name>_<hash8>.pdf
-        and return the saved absolute path as string.
+        (or /app/downloads/memur/<il>/ for memur) and return the saved path as string.
         """
+        download_dir = get_download_dir()
+        max_pdf_bytes = get_max_pdf_bytes()
+
         il_slug = slugify_tr(ilan["il"], max_len=40)
         base_name = slugify_tr(ilan.get("kurum_adi") or ilan.get("baslik") or "ilan", max_len=60)
         short_hash = ilan["pdf_url_hash"][:8]
 
         if ilan.get("ilan_turu") == "memur":
-            target_dir = DOWNLOAD_DIR / "memur" / il_slug
+            target_dir = download_dir / "memur" / il_slug
         else:
-            target_dir = DOWNLOAD_DIR / il_slug
-        target_dir.mkdir(parents=True, exist_ok=True)
+            target_dir = download_dir / il_slug
         target_path = (target_dir / f"{base_name}_{short_hash}.pdf").resolve()
 
-        # Path traversal guard: ensure resolved path stays inside DOWNLOAD_DIR
-        if not target_path.is_relative_to(DOWNLOAD_DIR.resolve()):
+        # Path traversal guard: ensure resolved path stays inside download_dir before creating dirs
+        if not target_path.is_relative_to(download_dir.resolve()):
             raise ValueError(f"Geçersiz indirme dosya yolu reddedildi: {target_path}")
+
+        target_dir.mkdir(parents=True, exist_ok=True)
 
         if target_path.exists() and target_path.stat().st_size > 0:
             logger.debug("PDF zaten diskte mevcut: %s", target_path)
@@ -336,30 +462,19 @@ class IskurScraper:
         _validate_iskur_url(pdf_url)
         logger.info("PDF indiriliyor: %s -> %s", pdf_url, target_path)
 
+        effective_referer = referer or (
+            MEMUR_LISTING_URL if ilan.get("ilan_turu") == "memur" else LISTING_URL
+        )
+        headers = self._session_headers(referer=effective_referer)
         tmp_path = target_path.with_suffix(".pdf.part")
-        total_bytes = 0
-        headers = self._session_headers(referer=referer or LISTING_URL)
-        try:
-            with self.client.stream("GET", pdf_url, headers=headers) as resp:
-                resp.raise_for_status()
-                with open(tmp_path, "wb") as f:
-                    first_chunk = True
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        if first_chunk:
-                            if not chunk.lstrip().startswith(b"%PDF"):
-                                raise ValueError(f"İndirilen dosya geçerli bir PDF değil: {pdf_url}")
-                            first_chunk = False
-                        total_bytes += len(chunk)
-                        if total_bytes > MAX_PDF_BYTES:
-                            raise ValueError(f"PDF boyut sınırı ({MAX_PDF_BYTES} byte) aşıldı: {pdf_url}")
-                        f.write(chunk)
-            tmp_path.replace(target_path)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
+
+        total_bytes = self._stream_pdf_to_disk(
+            pdf_url=pdf_url,
+            headers=headers,
+            tmp_path=tmp_path,
+            max_pdf_bytes=max_pdf_bytes,
+        )
+        tmp_path.replace(target_path)
 
         logger.info("PDF kaydedildi: %s (%d byte)", target_path, total_bytes)
         return str(target_path)

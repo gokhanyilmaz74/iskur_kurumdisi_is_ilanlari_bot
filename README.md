@@ -10,23 +10,24 @@
 - **Akıllı PDF Analizi (`src/pdf_parser.py`):**
   1. **Gemini Vision** (`GEMINI_MODEL`, varsayılan `gemini-3.5-flash-lite`, `x-goog-api-key` header, `429`/`503` retry)
   2. **PyMuPDF** (metin tabanlı PDF)
-  3. **Tesseract OCR** (`lang="tur"`, çoklu DPI/PSM fallback)
+  3. **Tesseract OCR** (`lang="tur"`): Hem işçi (`extract_ilan_details`) hem memur (`extract_memur_details`) ilanlarında eksik veya bozuk okunan alanlar/sayfalar için ortak 3 stratejili çoklu DPI/PSM fallback (`(200, PSM 6)`, `(300, PSM 6)`, `(250, PSM 4 + autocontrast)`) uygulanır.
   - Çoklu kadro/pozisyon içeren PDF'ler tek mesajda madde listesi olarak birleştirilir.
 - **Otomatik DB Temizleme (`src/cleanup_db.py`):**
-  - `gemini_temizlendi = FALSE` kayıtlarını 25'erli paketler halinde standartlaştırır (`503`/`429` hatasında 3 kez retry + kademeli paket küçültme: `25 → 12 → 6 → 5`).
+  - `GEMINI_API_KEY` tanımlıysa yeni kayıtlar için bildirimlerden önce çalıştırılır ve `gemini_temizlendi = FALSE` kayıtlarını 25'erli paketler halinde standartlaştırır (`503`/`429` hatasında retry + kademeli paket küçültme: `25 → 12 → 6 → 5`).
 - **Mükerrer Kayıt Engelleme:**
-  - `pdf_url_hash` (SHA-256 `UNIQUE INDEX`) ile aynı ilan tekrar indirilmez ve Telegram'a tekrar gönderilmez (`memur` kayıtları `memur:<url>` olarak adlandırılır).
+  - `pdf_url_hash` (SHA-256 `UNIQUE INDEX`) ile aynı ilan tekrar indirilmez ve Telegram'a tekrar gönderilmez (`memur` kayıtları `memur:<url>` olarak adlandırılır; PDF'ler `downloads_data` volume'u altında işçi için `/app/downloads/<il>/`, memur için `/app/downloads/memur/<il>/` yoluna kaydedilir).
 - **Güvenlik Sertleştirmeleri:**
-  - Non-root Docker kullanıcısı (`appuser`, UID `1000`) ve `.dockerignore`
-  - SSRF koruması (sadece `https://*.iskur.gov.tr`), path traversal koruması, stream boyut sınırı (`MAX_PDF_BYTES`, varsayılan `25 MB`) ve `%PDF` magic byte kontrolü
+  - Çok aşamalı `Dockerfile` (`api` ve `bot` stage'leri), non-root Docker kullanıcısı (`appuser`, UID `1000`) ve `.dockerignore`
+  - SSRF koruması (sadece `https://*.iskur.gov.tr`, yönlendirmeler dahil hop-by-hop doğrulama), path traversal koruması, stream boyut sınırı (`MAX_PDF_BYTES`, varsayılan `25 MB`), atomik `.pdf.part` yazımı ve `%PDF` magic byte kontrolü
   - `GEMINI_API_KEY` URL parametresi yerine `x-goog-api-key` HTTP header'ında gönderilir
-  - `GET /loglar` ucu `ADMIN_API_KEY` (`X-API-Key` header) ile korunur (tanımlı değilse `403`)
+  - `GET /loglar` ucu `ADMIN_API_KEY` (`X-API-Key` header) ile korunur (tanımlı değilse veya eşleşmezse `403` döner)
+  - `api` ve `db` portları yalnızca loopback arayüzüne (`127.0.0.1:8000:8000`, `127.0.0.1:5432:5432`) bağlanır; dış erişim için ters vekil (Nginx/Caddy) önerilir
   - Telegram komutlarında `chat_id` bazlı `2 sn` rate limiting
 
 ## Telegram Komutları
-- `/start`, `/yardim` — Hoş geldiniz mesajı ve komut listesi
+- `/start`, `/yardim`, `/help` — Hoş geldiniz mesajı ve komut listesi
 - `/iller` — Günü geçmemiş ilanı olan iller ve sayıları
-- `/il <il_adi>` (veya doğrudan il adı) — İlgili ildeki aktif ilanlar
+- `/il <il_adi>` (veya özel sohbetlerde doğrudan il adı) — İlgili ildeki aktif ilanlar
 - `/memur` — Güncel kamu memur alım ilanları
 - `/isci` — Güncel kurumdışı kamu işçi alım ilanları
 - `/ilanlar` — Her iki ilan türünü birlikte listeler
@@ -37,10 +38,10 @@
 - `GET /docs` — Swagger UI
 - `GET /redoc` — ReDoc
 - `GET /openapi.json` — OpenAPI JSON şeması
-- `GET /health` — DB sağlık kontrolü
+- `GET /health` — DB sağlık kontrolü (DB erişilemezse HTTP `503`)
 - `GET /istatistikler` — `isci` ve `memur` toplam/aktif ilan sayıları
-- `GET /iller?aktif_sadece=true&ilan_turu=memur` — Aktif ilanı olan iller (`ilan_turu` opsiyonel)
-- `GET /ilanlar?il=istanbul&ilan_turu=memur&aktif_sadece=true&limit=100&offset=0` — Filtreli ilan listesi
+- `GET /iller?aktif_sadece=true&ilan_turu=memur` — Aktif ilanı olan iller (`ilan_turu`: `isci` veya `memur`, geçersiz değerde `422`)
+- `GET /ilanlar?il=istanbul&ilan_turu=memur&aktif_sadece=true&limit=100&offset=0` — SQL üzerinden filtrelenmiş/sayfalanmış ilan listesi
 - `GET /ilanlar/{ilan_id}` — Tekil ilan detayı
 - `GET /loglar?limit=50` — Son hata/uyarı logları (`X-API-Key: <ADMIN_API_KEY>` gerekir)
 
@@ -51,36 +52,65 @@ cd iskur_kurumdisi_is_ilanlari_bot
 
 cp .env.example .env
 vi .env
-# .env içindeki TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY ve POSTGRES_* alanlarını doldurun.
+# .env içindeki POSTGRES_PASSWORD, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+# GEMINI_API_KEY ve ADMIN_API_KEY alanlarını doldurun.
 
-# Non-root (appuser UID 1000) için downloads dizin izinleri
-sudo chown -R 1000:1000 ./downloads
-
-# Başlat / Güncelle
+# Başlat / Güncelle (PDF'ler otomatik olarak downloads_data named volume içinde saklanır)
 docker compose up -d --build
 
 # Log takibi
 docker compose logs -f api app
 ```
 
-### Tek Seferlik Yardımcı Komutlar
+### Mevcut `./downloads` Klasöründen `downloads_data` Volume'una Taşıma (Yükseltme)
+Önceki sürümlerde `./downloads:/app/downloads` bind mount kullanıyorsanız, mevcut PDF'leri yeni `downloads_data` Docker named volume'una kopyalamak için şu adımları izleyin:
+
+```bash
+# 1. Konteynerleri ve downloads_data volume'unu oluşturun (henüz başlatmadan)
+docker compose create app
+
+# 2. Mevcut ./downloads/* içeriğini volume içine kopyalayın
+docker compose cp ./downloads/. app:/app/downloads/
+
+# 3. Dosya sahipliğini non-root appuser (UID 1000) olarak güncelleyin
+docker compose run --rm --no-deps --user root app chown -R 1000:1000 /app/downloads
+
+# 4. Servisleri başlatın
+docker compose up -d
+```
+
+### Tek Seferlik Yardımcı ve Test Komutları
 ```bash
 # DB alanlarını Gemini ile standartlaştır (önizleme / uygula)
 docker compose run --rm --no-deps app python -m src.cleanup_db --dry-run
 docker compose run --rm --no-deps app python -m src.cleanup_db
 
-# Eksik/bozuk PDF kayıtlarını tekrar oku
+# Eksik/bozuk PDF kayıtlarını tekrar oku (işçi ve memur dahil)
 docker compose run --rm --no-deps app python -m src.backfill_ocr
+
+# Birim testlerini çalıştır
+python -m unittest discover -s tests -v
 ```
 
 ## Önemli Ortam Değişkenleri (`.env`)
-| Değişken | Açıklama |
-| :--- | :--- |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | PostgreSQL bağlantı bilgileri |
-| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram bot ve hedef grup/sohbet ID |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | Gemini API anahtarı ve model (`gemini-3.5-flash-lite`) |
-| `API_BASE_URL` | Docker içinde `http://api:8000` önerilir |
-| `ADMIN_API_KEY` | `GET /loglar` ucunu korumak için opsiyonel anahtar |
-| `CHECK_INTERVAL_MINUTES` | Tarama periyodu (varsayılan `60`) |
-| `TARGET_CITIES` | Opsiyonel il filtresi (ör. `adana,ankara`) |
-| `RUN_ONLY_ONCE` / `FORCE_RESEND` | Test amaçlı tek seferlik / yeniden gönderim bayrakları |
+| Değişken | Varsayılan | Açıklama |
+| :--- | :--- | :--- |
+| `POSTGRES_USER` | `iskur_user` | PostgreSQL kullanıcı adı |
+| `POSTGRES_PASSWORD` | _(boş)_ | PostgreSQL parolası (üretimde güçlü bir değer girin) |
+| `POSTGRES_DB` | `iskur_db` | PostgreSQL veritabanı adı |
+| `POSTGRES_HOST` | `db` | PostgreSQL sunucu adresi |
+| `POSTGRES_PORT` | `5432` | PostgreSQL portu |
+| `DATABASE_URL` | _(opsiyonel)_ | Harici PostgreSQL bağlantı URL'si (tanımlıysa `POSTGRES_*` yerine kullanılır) |
+| `TELEGRAM_BOT_TOKEN` | _(boş)_ | Telegram Bot API token |
+| `TELEGRAM_CHAT_ID` | _(boş)_ | Bildirimlerin gönderileceği Telegram sohbet/grup ID |
+| `GEMINI_API_KEY` | _(boş)_ | 1. öncelik PDF çıkarımı ve otomatik DB temizleme için Gemini API anahtarı |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Kullanılacak Gemini model adı |
+| `ADMIN_API_KEY` | _(boş)_ | `GET /loglar` ucu için `X-API-Key` doğrulama anahtarı (boşsa `403`) |
+| `API_BASE_URL` | `http://api:8000` | Bot komut dinleyicisinin FastAPI adresi (Docker içinde `http://api:8000`) |
+| `TARGET_CITIES` | _(boş)_ | Opsiyonel il filtresi (virgülle ayrılmış, ör. `adana,ankara`) |
+| `FORCE_RESEND` | `false` | `true` ise mevcut kayıtlar da güncellenip yeniden Telegram'a gönderilir |
+| `MAX_PDF_BYTES` | `26214400` | İndirilecek maksimum PDF boyutu (byte, varsayılan `25 MB`) |
+| `DOWNLOAD_DIR` | `/app/downloads` | İndirilen PDF dosyalarının kök dizini |
+| `CHECK_INTERVAL_MINUTES` | `60` | Tarama periyodu (dakika, en az `1`) |
+| `RUN_ONLY_ONCE` | `false` | `true` ise tek tarama döngüsü çalıştırıp çıkar |
+| `LOG_LEVEL` | `INFO` | Log seviyesi (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |

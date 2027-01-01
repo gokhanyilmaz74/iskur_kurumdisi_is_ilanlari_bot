@@ -48,9 +48,8 @@ def _tr_capitalize_word(word: str) -> str:
 
 def tr_title_case(text: Optional[str]) -> Optional[str]:
     """
-    Convert Turkish text to clean Title Case while preserving conjunctions
+    Normalize Turkish text to Title Case while preserving conjunctions
     (lowercase) and common abbreviations (uppercase).
-    Only applies full normalization when the text is mostly uppercase or mixed noisy.
     """
     if not text:
         return text
@@ -62,7 +61,10 @@ def tr_title_case(text: Optional[str]) -> Optional[str]:
     out = []
     for idx, tok in enumerate(tokens):
         # Preserve leading/trailing punctuation around token
-        m = re.match(r"^([^A-Za-zÇĞİÖŞÜçğıöşü0-9]*)(.*?)([^A-Za-zÇĞİÖŞÜçğıöşü0-9]*)$", tok)
+        m = re.match(
+            r"^([^A-Za-zÇĞİÖŞÜçğıöşüÂâÎîÛû0-9]*)(.*?)([^A-Za-zÇĞİÖŞÜçğıöşüÂâÎîÛû0-9]*)$",
+            tok,
+        )
         if not m:
             out.append(tok)
             continue

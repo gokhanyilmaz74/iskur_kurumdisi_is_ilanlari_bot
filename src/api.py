@@ -1,23 +1,30 @@
+import logging
 import os
 import secrets
-from collections import Counter
 from contextlib import asynccontextmanager
-from datetime import date, datetime
-from typing import List, Optional
+from datetime import datetime
+from typing import List, Literal, Optional
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, text
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from src.bot_commands import _is_active
 from src.database import Ilan, Log, SessionLocal, init_db
-from src.scraper import slugify_tr
+from src.domain import slugify_city, today_tr
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
+    skip_init = os.getenv("SKIP_INIT_DB", "").strip().lower() in ("1", "true", "yes")
+    if not skip_init:
+        init_db()
     yield
 
 
@@ -87,72 +94,92 @@ class LogOut(BaseModel):
 
 @app.get("/health", tags=["Sistem"])
 def health_check(db: Session = Depends(get_db)):
-    db.execute(text("SELECT 1"))
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.warning("Veritabanı sağlık kontrolü başarısız: %s", exc)
+        raise HTTPException(status_code=503, detail="Veritabanı bağlantısı kurulamadı")
     return {"status": "ok"}
 
 
 @app.get("/istatistikler", tags=["Sistem"])
 def get_istatistikler(db: Session = Depends(get_db)):
-    today = date.today()
-    rows = list(db.execute(select(Ilan)).scalars().all())
-    isci_all = [r for r in rows if (r.ilan_turu or "isci") == "isci"]
-    memur_all = [r for r in rows if r.ilan_turu == "memur"]
-    return {
-        "toplam": len(rows),
-        "aktif_toplam": sum(1 for r in rows if _is_active(r, today)),
-        "isci": {
-            "toplam": len(isci_all),
-            "aktif": sum(1 for r in isci_all if _is_active(r, today)),
-        },
-        "memur": {
-            "toplam": len(memur_all),
-            "aktif": sum(1 for r in memur_all if _is_active(r, today)),
-        },
+    today = today_tr()
+    active_cond = or_(Ilan.son_basvuru_date.is_(None), Ilan.son_basvuru_date >= today)
+    stmt = select(
+        Ilan.ilan_turu,
+        func.count(Ilan.id),
+        func.coalesce(func.sum(case((active_cond, 1), else_=0)), 0),
+    ).group_by(Ilan.ilan_turu)
+    rows = db.execute(stmt).all()
+
+    stats = {
+        "toplam": 0,
+        "aktif_toplam": 0,
+        "isci": {"toplam": 0, "aktif": 0},
+        "memur": {"toplam": 0, "aktif": 0},
     }
+    for ilan_turu_val, toplam_cnt, aktif_cnt in rows:
+        t_cnt = int(toplam_cnt or 0)
+        a_cnt = int(aktif_cnt or 0)
+        stats["toplam"] += t_cnt
+        stats["aktif_toplam"] += a_cnt
+        bucket = "memur" if ilan_turu_val == "memur" else "isci"
+        stats[bucket]["toplam"] += t_cnt
+        stats[bucket]["aktif"] += a_cnt
+    return stats
 
 
 @app.get("/iller", response_model=List[IlOzet], tags=["İlanlar"])
 def list_iller(
-    ilan_turu: Optional[str] = Query(None, description="İlan türü filtresi: isci veya memur"),
+    ilan_turu: Optional[Literal["isci", "memur"]] = Query(
+        None, description="İlan türü filtresi: isci veya memur"
+    ),
     aktif_sadece: bool = Query(True, description="Sadece günü geçmemiş ilanları say"),
     db: Session = Depends(get_db),
 ):
-    today = date.today()
-    stmt = select(Ilan)
+    stmt = (
+        select(Ilan.il, func.count(Ilan.id))
+        .group_by(Ilan.il)
+        .order_by(Ilan.il.asc())
+    )
     if ilan_turu:
-        stmt = stmt.where(Ilan.ilan_turu == ilan_turu.strip().lower())
-    rows = list(db.execute(stmt).scalars().all())
+        stmt = stmt.where(Ilan.ilan_turu == ilan_turu)
     if aktif_sadece:
-        rows = [r for r in rows if _is_active(r, today)]
-    counts = Counter(r.il for r in rows)
-    return [
-        IlOzet(il=il_name, ilan_sayisi=cnt)
-        for il_name, cnt in sorted(counts.items(), key=lambda x: x[0])
-    ]
+        today = today_tr()
+        stmt = stmt.where(
+            or_(Ilan.son_basvuru_date.is_(None), Ilan.son_basvuru_date >= today)
+        )
+    rows = db.execute(stmt).all()
+    return [IlOzet(il=il_name, ilan_sayisi=int(cnt)) for il_name, cnt in rows]
 
 
 @app.get("/ilanlar", response_model=List[IlanOut], tags=["İlanlar"])
 def list_ilanlar(
     il: Optional[str] = Query(None, description="İl adı filtresi (ör. adana, bartın)"),
-    ilan_turu: Optional[str] = Query(None, description="İlan türü filtresi: isci veya memur"),
+    ilan_turu: Optional[Literal["isci", "memur"]] = Query(
+        None, description="İlan türü filtresi: isci veya memur"
+    ),
     aktif_sadece: bool = Query(True, description="Sadece günü geçmemiş ilanları getir"),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    today = date.today()
     stmt = select(Ilan).order_by(Ilan.id.desc())
     if ilan_turu:
-        stmt = stmt.where(Ilan.ilan_turu == ilan_turu.strip().lower())
-    rows = list(db.execute(stmt).scalars().all())
-
+        stmt = stmt.where(Ilan.ilan_turu == ilan_turu)
     if aktif_sadece:
-        rows = [r for r in rows if _is_active(r, today)]
+        today = today_tr()
+        stmt = stmt.where(
+            or_(Ilan.son_basvuru_date.is_(None), Ilan.son_basvuru_date >= today)
+        )
     if il:
-        target_slug = slugify_tr(il, max_len=40)
-        rows = [r for r in rows if slugify_tr(r.il, max_len=40) == target_slug]
-
-    return rows[offset : offset + limit]
+        target_slug = slugify_city(il, max_len=40)
+        if target_slug is None:
+            return []
+        stmt = stmt.where(Ilan.il_slug == target_slug)
+    stmt = stmt.offset(offset).limit(limit)
+    return list(db.execute(stmt).scalars().all())
 
 
 @app.get("/ilanlar/{ilan_id}", response_model=IlanOut, tags=["İlanlar"])
