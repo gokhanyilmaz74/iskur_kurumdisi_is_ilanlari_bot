@@ -327,6 +327,18 @@ def main() -> None:
         max_instances=1,
         coalesce=True,
     )
+    import signal
+
+    def _handle_shutdown(signum, _frame):
+        logger.info("Kapanma sinyali alındı (%s); servisler durduruluyor...", signum)
+        if cmd_listener:
+            cmd_listener.stop()
+        if scheduler.running:
+            scheduler.shutdown(wait=False)
+
+    signal.signal(signal.SIGTERM, _handle_shutdown)
+    signal.signal(signal.SIGINT, _handle_shutdown)
+
     logger.info(
         "Zamanlayıcı başlatıldı. Her %d dakikada bir tarama yapılacak.",
         interval_minutes,
@@ -334,6 +346,8 @@ def main() -> None:
     try:
         scheduler.start()
     except (KeyboardInterrupt, SystemExit):
+        if cmd_listener:
+            cmd_listener.stop()
         logger.info("Zamanlayıcı durduruldu.")
 
 

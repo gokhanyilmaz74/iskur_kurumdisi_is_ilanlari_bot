@@ -17,6 +17,10 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 COPY src/ ./src/
 
-RUN mkdir -p /app/downloads
+RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/downloads \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 CMD ["python", "-m", "src.main"]

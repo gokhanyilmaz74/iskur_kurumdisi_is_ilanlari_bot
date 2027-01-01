@@ -58,9 +58,10 @@ def _call_gemini_batch(
             "responseMimeType": "application/json",
         },
     }
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     for attempt in range(1, max_retries + 1):
         with httpx.Client(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
-            resp = client.post(url, params={"key": api_key}, json=payload)
+            resp = client.post(url, headers=headers, json=payload)
         if resp.status_code == 200:
             data = resp.json()
             text = (

@@ -101,6 +101,8 @@ class TelegramCommandListener:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._offset: int = 0
+        self._last_cmd_ts: dict[int, float] = {}
+        self._cooldown_sec: float = 2.0
 
     def is_configured(self) -> bool:
         return bool(self.bot_token)
@@ -133,6 +135,12 @@ class TelegramCommandListener:
         if not cmd:
             return
 
+        now = time.monotonic()
+        last = self._last_cmd_ts.get(chat_id, 0.0)
+        if now - last < self._cooldown_sec:
+            return
+        self._last_cmd_ts[chat_id] = now
+
         lower = cmd.lower()
         if lower.startswith("/start") or lower.startswith("/help") or lower.startswith("/yardim"):
             welcome = (
@@ -150,35 +158,32 @@ class TelegramCommandListener:
 
         if lower.startswith("/memur"):
             results = _get_active_ilanlar(ilan_turu="memur")
-            if not results:
-                self._send_text(chat_id, "Şu anda günü geçmemiş kamu memur alım ilanı bulunmuyor.")
-                return
-            self._send_text(chat_id, f"🏛️ Güncel <b>{len(results)}</b> kamu memur alım ilanı bulundu:")
-            for ilan in results[:20]:
-                self._send_text(chat_id, self.notifier._format_caption(ilan))
-                time.sleep(0.7)
+            self._send_listing_results(
+                chat_id,
+                "Şu anda günü geçmemiş kamu memur alım ilanı bulunmuyor.",
+                f"🏛️ Güncel <b>{len(results)}</b> kamu memur alım ilanı bulundu:",
+                results,
+            )
             return
 
         if lower.startswith("/isci"):
             results = _get_active_ilanlar(ilan_turu="isci")
-            if not results:
-                self._send_text(chat_id, "Şu anda günü geçmemiş kamu işçi alım ilanı bulunmuyor.")
-                return
-            self._send_text(chat_id, f"📢 Güncel <b>{len(results)}</b> kamu işçi alım ilanı bulundu:")
-            for ilan in results[:20]:
-                self._send_text(chat_id, self.notifier._format_caption(ilan))
-                time.sleep(0.7)
+            self._send_listing_results(
+                chat_id,
+                "Şu anda günü geçmemiş kamu işçi alım ilanı bulunmuyor.",
+                f"📢 Güncel <b>{len(results)}</b> kamu işçi alım ilanı bulundu:",
+                results,
+            )
             return
 
         if lower.startswith("/ilanlar"):
             results = _get_active_ilanlar()
-            if not results:
-                self._send_text(chat_id, "Şu anda günü geçmemiş aktif ilan bulunmuyor.")
-                return
-            self._send_text(chat_id, f"📋 Toplam <b>{len(results)}</b> güncel ilan bulundu (ilk 20 gösteriliyor):")
-            for ilan in results[:20]:
-                self._send_text(chat_id, self.notifier._format_caption(ilan))
-                time.sleep(0.7)
+            self._send_listing_results(
+                chat_id,
+                "Şu anda günü geçmemiş aktif ilan bulunmuyor.",
+                f"📋 Toplam <b>{len(results)}</b> güncel ilan bulundu (ilk 20 gösteriliyor):",
+                results,
+            )
             return
 
         if lower.startswith("/iller"):
@@ -224,6 +229,15 @@ class TelegramCommandListener:
         for ilan in results[:20]:
             msg = self.notifier._format_caption(ilan)
             self._send_text(chat_id, msg)
+            time.sleep(0.7)
+
+    def _send_listing_results(self, chat_id: int, empty_msg: str, header: str, results: List) -> None:
+        if not results:
+            self._send_text(chat_id, empty_msg)
+            return
+        self._send_text(chat_id, header)
+        for ilan in results[:20]:
+            self._send_text(chat_id, self.notifier._format_caption(ilan))
             time.sleep(0.7)
 
     def _poll_loop(self) -> None:

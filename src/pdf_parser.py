@@ -96,6 +96,7 @@ def _extract_with_gemini_vision(page) -> Dict[str, Optional[str]]:
             "Bir alan sayfada yoksa null yaz."
         )
         url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
+        headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
         payload = {
             "contents": [
                 {
@@ -110,10 +111,20 @@ def _extract_with_gemini_vision(page) -> Dict[str, Optional[str]]:
                 "responseMimeType": "application/json",
             },
         }
-        with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
-            resp = client.post(url, params={"key": api_key}, json=payload)
-        if resp.status_code != 200:
-            logger.warning("Gemini Vision HTTP %s: %s", resp.status_code, resp.text[:200])
+        resp = None
+        for attempt in range(1, 4):
+            with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+                resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code == 200:
+                break
+            if resp.status_code in (429, 503) and attempt < 3:
+                logger.warning("Gemini Vision HTTP %s (deneme %d/3) — yeniden denenecek", resp.status_code, attempt)
+                import time as _time
+                _time.sleep(2 * attempt)
+                continue
+            break
+        if resp is None or resp.status_code != 200:
+            logger.warning("Gemini Vision HTTP %s: %s", resp.status_code if resp else "NONE", (resp.text[:200] if resp else ""))
             return {}
 
         data = resp.json()
@@ -362,6 +373,7 @@ def _extract_memur_with_gemini_vision(page) -> Dict[str, Optional[str]]:
             "- Sayfada olmayan bilgileri kesinlikle uydurma; `null` yaz."
         )
         url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
+        headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
         payload = {
             "contents": [
                 {
@@ -376,10 +388,20 @@ def _extract_memur_with_gemini_vision(page) -> Dict[str, Optional[str]]:
                 "responseMimeType": "application/json",
             },
         }
-        with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
-            resp = client.post(url, params={"key": api_key}, json=payload)
-        if resp.status_code != 200:
-            logger.warning("Gemini Vision (memur) HTTP %s: %s", resp.status_code, resp.text[:200])
+        resp = None
+        for attempt in range(1, 4):
+            with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+                resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code == 200:
+                break
+            if resp.status_code in (429, 503) and attempt < 3:
+                logger.warning("Gemini Vision (memur) HTTP %s (deneme %d/3) — yeniden denenecek", resp.status_code, attempt)
+                import time as _time
+                _time.sleep(2 * attempt)
+                continue
+            break
+        if resp is None or resp.status_code != 200:
+            logger.warning("Gemini Vision (memur) HTTP %s: %s", resp.status_code if resp else "NONE", (resp.text[:200] if resp else ""))
             return {}
 
         data = resp.json()

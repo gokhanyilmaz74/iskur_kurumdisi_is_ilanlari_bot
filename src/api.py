@@ -1,8 +1,11 @@
+import os
+import secrets
 from collections import Counter
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -11,16 +14,28 @@ from src.bot_commands import _is_active
 from src.database import Ilan, Log, SessionLocal, init_db
 from src.scraper import slugify_tr
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="İŞKUR Kurumdışı Kamu İşçi Alım İlanları API",
     version="1.0.0",
     description="Saatlik tarama ile PostgreSQL'e kaydedilen İŞKUR ilanlarını sunan REST API.",
+    lifespan=lifespan,
 )
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 def get_db():
@@ -103,10 +118,10 @@ def list_iller(
     db: Session = Depends(get_db),
 ):
     today = date.today()
-    rows = list(db.execute(select(Ilan)).scalars().all())
+    stmt = select(Ilan)
     if ilan_turu:
-        turu = ilan_turu.strip().lower()
-        rows = [r for r in rows if (r.ilan_turu or "isci") == turu]
+        stmt = stmt.where(Ilan.ilan_turu == ilan_turu.strip().lower())
+    rows = list(db.execute(stmt).scalars().all())
     if aktif_sadece:
         rows = [r for r in rows if _is_active(r, today)]
     counts = Counter(r.il for r in rows)
@@ -126,11 +141,11 @@ def list_ilanlar(
     db: Session = Depends(get_db),
 ):
     today = date.today()
-    rows = list(db.execute(select(Ilan).order_by(Ilan.id.desc())).scalars().all())
-
+    stmt = select(Ilan).order_by(Ilan.id.desc())
     if ilan_turu:
-        turu = ilan_turu.strip().lower()
-        rows = [r for r in rows if (r.ilan_turu or "isci") == turu]
+        stmt = stmt.where(Ilan.ilan_turu == ilan_turu.strip().lower())
+    rows = list(db.execute(stmt).scalars().all())
+
     if aktif_sadece:
         rows = [r for r in rows if _is_active(r, today)]
     if il:
@@ -151,7 +166,11 @@ def get_ilan(ilan_id: int, db: Session = Depends(get_db)):
 @app.get("/loglar", response_model=List[LogOut], tags=["Sistem"])
 def list_loglar(
     limit: int = Query(50, ge=1, le=200),
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     db: Session = Depends(get_db),
 ):
+    admin_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not admin_key or not x_api_key or not secrets.compare_digest(x_api_key, admin_key):
+        raise HTTPException(status_code=403, detail="Bu uç noktaya erişim yetkiniz yok")
     stmt = select(Log).order_by(Log.id.desc()).limit(limit)
     return list(db.execute(stmt).scalars().all())

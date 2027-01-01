@@ -6,7 +6,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -81,6 +81,20 @@ def polite_sleep(min_s: float = 2.0, max_s: float = 5.0) -> None:
     delay = random.uniform(min_s, max_s)
     logger.debug("Rate limit beklemesi: %.2f sn", delay)
     time.sleep(delay)
+
+
+MAX_PDF_BYTES = int(os.getenv("MAX_PDF_BYTES", str(25 * 1024 * 1024)))
+ALLOWED_HOSTS = ("iskur.gov.tr",)
+
+
+def _validate_iskur_url(url: str) -> None:
+    """Allow only HTTPS downloads from iskur.gov.tr and its subdomains (SSRF protection)."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not any(
+        host == allowed or host.endswith(f".{allowed}") for allowed in ALLOWED_HOSTS
+    ):
+        raise ValueError(f"İzin verilmeyen indirme URL'si reddedildi: {url}")
 
 
 class WafBlockedError(Exception):
@@ -308,18 +322,44 @@ class IskurScraper:
         else:
             target_dir = DOWNLOAD_DIR / il_slug
         target_dir.mkdir(parents=True, exist_ok=True)
-        target_path = target_dir / f"{base_name}_{short_hash}.pdf"
+        target_path = (target_dir / f"{base_name}_{short_hash}.pdf").resolve()
+
+        # Path traversal guard: ensure resolved path stays inside DOWNLOAD_DIR
+        if not target_path.is_relative_to(DOWNLOAD_DIR.resolve()):
+            raise ValueError(f"Geçersiz indirme dosya yolu reddedildi: {target_path}")
 
         if target_path.exists() and target_path.stat().st_size > 0:
             logger.debug("PDF zaten diskte mevcut: %s", target_path)
             return str(target_path)
 
         pdf_url = ilan["pdf_url"]
+        _validate_iskur_url(pdf_url)
         logger.info("PDF indiriliyor: %s -> %s", pdf_url, target_path)
-        resp = self._fetch(pdf_url, referer=referer or LISTING_URL)
 
-        with open(target_path, "wb") as f:
-            f.write(resp.content)
+        tmp_path = target_path.with_suffix(".pdf.part")
+        total_bytes = 0
+        headers = self._session_headers(referer=referer or LISTING_URL)
+        try:
+            with self.client.stream("GET", pdf_url, headers=headers) as resp:
+                resp.raise_for_status()
+                with open(tmp_path, "wb") as f:
+                    first_chunk = True
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        if first_chunk:
+                            if not chunk.lstrip().startswith(b"%PDF"):
+                                raise ValueError(f"İndirilen dosya geçerli bir PDF değil: {pdf_url}")
+                            first_chunk = False
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_PDF_BYTES:
+                            raise ValueError(f"PDF boyut sınırı ({MAX_PDF_BYTES} byte) aşıldı: {pdf_url}")
+                        f.write(chunk)
+            tmp_path.replace(target_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
-        logger.info("PDF kaydedildi: %s (%d byte)", target_path, len(resp.content))
+        logger.info("PDF kaydedildi: %s (%d byte)", target_path, total_bytes)
         return str(target_path)
