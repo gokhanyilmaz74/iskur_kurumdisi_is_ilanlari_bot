@@ -129,7 +129,7 @@ class TelegramNotifier:
         if ilan_turu == "memur":
             header = "🏛 <b>İŞKUR Kamu Memur Alım İlanı</b>"
         else:
-            header = "📢 <b>İŞKUR Kurumdışı Kamu İşçi İlanı</b>"
+            header = "📢 <b>İŞKUR Kurumdışı İşçi İlanı</b>"
 
         il_line = f"📍 <b>İl:</b> {il}" + (f" / {ilce}" if ilce else "")
         kurum_prefix = "🏢 <b>Kurum:</b> "
