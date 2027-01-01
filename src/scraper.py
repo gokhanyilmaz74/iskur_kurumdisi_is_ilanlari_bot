@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.iskur.gov.tr"
 LISTING_URL = "https://www.iskur.gov.tr/ilanlar/kurumdisi-kamu-isci-alim-ilanlari/"
+MEMUR_LISTING_URL = "https://www.iskur.gov.tr/ilanlar/kamu-memur-alim-ilanlari/"
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "/app/downloads"))
 
 USER_AGENTS = [
@@ -138,14 +139,14 @@ class IskurScraper:
                 )
         return resp
 
-    def fetch_province_links(self) -> List[Tuple[str, str]]:
+    def fetch_province_links(self, listing_url: str = LISTING_URL) -> List[Tuple[str, str]]:
         """
         Fetch the main listing page and extract active (province_name, province_url) pairs.
         The site filters provinces via query string: ?idId=<city_id>&il=<city_name>.
         Provinces with 0 active announcements are skipped to avoid unnecessary requests.
         """
-        logger.info("Ana sayfa taranıyor: %s", LISTING_URL)
-        resp = self._fetch(LISTING_URL)
+        logger.info("Ana sayfa taranıyor: %s", listing_url)
+        resp = self._fetch(listing_url)
         soup = BeautifulSoup(resp.text, "html.parser")
 
         provinces: List[Tuple[str, str]] = []
@@ -167,7 +168,7 @@ class IskurScraper:
                     continue
 
                 seen_ids.add(city_id)
-                url = f"{LISTING_URL}?idId={quote(city_id)}&il={quote(city_name)}"
+                url = f"{listing_url}?idId={quote(city_id)}&il={quote(city_name)}"
                 provinces.append((city_name, url))
 
         # Fallback: SVG map <g data-iladi="..." data-count="...">
@@ -183,7 +184,7 @@ class IskurScraper:
                     if not count_str.isdigit() or int(count_str) <= 0:
                         continue
                     seen_ids.add(city_id)
-                    url = f"{LISTING_URL}?idId={quote(city_id)}&il={quote(city_name)}"
+                    url = f"{listing_url}?idId={quote(city_id)}&il={quote(city_name)}"
                     provinces.append((city_name, url))
 
         # Optional filter via TARGET_CITIES env var (e.g. "adana,ankara")
@@ -200,7 +201,26 @@ class IskurScraper:
             logger.info("Aktif ilanı bulunan toplam %d il bulundu.", len(provinces))
         return provinces
 
-    def parse_province_page(self, province_name: str, url: str) -> List[Dict]:
+    def fetch_memur_province_links(self) -> List[Tuple[str, str]]:
+        """Fetch active (province_name, province_url) pairs for Kamu Memur Alım İlanları."""
+        return self.fetch_province_links(listing_url=MEMUR_LISTING_URL)
+
+    def parse_memur_province_page(self, province_name: str, url: str) -> List[Dict]:
+        """Parse a Kamu Memur Alım İlanları province page."""
+        return self.parse_province_page(
+            province_name,
+            url,
+            referer=MEMUR_LISTING_URL,
+            ilan_turu="memur",
+        )
+
+    def parse_province_page(
+        self,
+        province_name: str,
+        url: str,
+        referer: str = LISTING_URL,
+        ilan_turu: str = "isci",
+    ) -> List[Dict]:
         """
         Fetch a province page and parse all <tr class="clickable-row"> rows.
         Columns:
@@ -208,8 +228,8 @@ class IskurScraper:
           td[1]: İlanın Başlığı / Kurum Adı
           td[2]: PDF link (<a class="file-link-tag" href="/medya/...">)
         """
-        logger.info("İl taranıyor: %s (%s)", province_name, url)
-        resp = self._fetch(url, referer=LISTING_URL)
+        logger.info("[%s] İl taranıyor: %s (%s)", ilan_turu, province_name, url)
+        resp = self._fetch(url, referer=referer)
         soup = BeautifulSoup(resp.text, "html.parser")
 
         items: List[Dict] = []
@@ -225,7 +245,9 @@ class IskurScraper:
                 continue
 
             pdf_url = urljoin(BASE_URL, file_url)
-            pdf_hash = compute_url_hash(pdf_url)
+            # Keep isci hashes identical to existing DB rows; namespace memur to prevent cross-category collision
+            hash_input = pdf_url if ilan_turu == "isci" else f"{ilan_turu}:{pdf_url}"
+            pdf_hash = compute_url_hash(hash_input)
             if pdf_hash in seen_hashes:
                 continue
             seen_hashes.add(pdf_hash)
@@ -249,10 +271,15 @@ class IskurScraper:
                 baslik = (link_tag.get("aria-label") or "").replace(" - PDF dosyasını aç", "").strip()
 
             if not baslik:
-                baslik = "İŞKUR Kurumdışı Kamu İşçi Alım İlanı"
+                baslik = (
+                    "İŞKUR Kamu Memur Alım İlanı"
+                    if ilan_turu == "memur"
+                    else "İŞKUR Kurumdışı Kamu İşçi Alım İlanı"
+                )
 
             items.append(
                 {
+                    "ilan_turu": ilan_turu,
                     "il": province_name,
                     "ilce": None,
                     "kurum_adi": baslik[:500],
@@ -276,7 +303,10 @@ class IskurScraper:
         base_name = slugify_tr(ilan.get("kurum_adi") or ilan.get("baslik") or "ilan", max_len=60)
         short_hash = ilan["pdf_url_hash"][:8]
 
-        target_dir = DOWNLOAD_DIR / il_slug
+        if ilan.get("ilan_turu") == "memur":
+            target_dir = DOWNLOAD_DIR / "memur" / il_slug
+        else:
+            target_dir = DOWNLOAD_DIR / il_slug
         target_dir.mkdir(parents=True, exist_ok=True)
         target_path = target_dir / f"{base_name}_{short_hash}.pdf"
 

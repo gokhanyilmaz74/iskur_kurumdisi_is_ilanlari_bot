@@ -130,6 +130,9 @@ def _extract_with_gemini_vision(page) -> Dict[str, Optional[str]]:
         # Strip optional markdown code fences
         raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
         parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            logger.warning("Gemini Vision beklenmeyen JSON tipi döndürdü: %s", type(parsed).__name__)
+            return {}
         out: Dict[str, Optional[str]] = {}
         for key in ("meslek_adi", "acik_is_sayisi", "basvuru_tarihleri"):
             v = parsed.get(key)
@@ -333,4 +336,210 @@ def extract_ilan_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
         return final
     except Exception as exc:
         logger.warning("PDF içerik ayrıştırma hatası (%s): %s", path.name, exc)
+        return empty
+
+
+def _extract_memur_with_gemini_vision(page) -> Dict[str, Optional[str]]:
+    """Extract structured memur recruitment fields from a single PDF page via Gemini Vision."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return {}
+
+    try:
+        pix = page.get_pixmap(dpi=150)
+        img_b64 = base64.b64encode(pix.tobytes("jpeg")).decode("ascii")
+
+        prompt = (
+            "Bu bir İŞKUR Kamu Memur Alım İlanı sayfasıdır. "
+            "Sayfadaki bilgileri oku ve SADECE geçerli JSON döndür (ek açıklama yazma):\n"
+            '{"kurum_adi": "...", "meslek_adi": "...", "acik_is_sayisi": "...", '
+            '"basvuru_tarihleri": "...", "kpss_bilgisi": "...", "egitim_sartlari": "...", '
+            '"ozel_sartlar": "..."}\n'
+            "- Birden fazla kadro/pozisyon varsa `meslek_adi` alanını madde listesi olarak yaz "
+            "(ör. \"• Zabıta Memuru (Erkek) — 27 kişi (P93 / 70)\\n• Zabıta Memuru (Kadın) — 3 kişi (P93 / 70)\").\n"
+            "- `acik_is_sayisi` toplam alınacak kişi sayısını (sadece rakam) içersin.\n"
+            "- `basvuru_tarihleri` örn: \"11.01.2027 - 13.01.2027\".\n"
+            "- Sayfada olmayan bilgileri kesinlikle uydurma; `null` yaz."
+        )
+        url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0,
+                "responseMimeType": "application/json",
+            },
+        }
+        with httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
+            resp = client.post(url, params={"key": api_key}, json=payload)
+        if resp.status_code != 200:
+            logger.warning("Gemini Vision (memur) HTTP %s: %s", resp.status_code, resp.text[:200])
+            return {}
+
+        data = resp.json()
+        raw_text = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        if not raw_text:
+            return {}
+
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            logger.warning("Gemini Vision (memur) beklenmeyen JSON tipi döndürdü: %s", type(parsed).__name__)
+            return {}
+        out: Dict[str, Optional[str]] = {}
+        limits = {
+            "kurum_adi": 500,
+            "meslek_adi": 500,
+            "acik_is_sayisi": 50,
+            "basvuru_tarihleri": 120,
+            "kpss_bilgisi": 200,
+            "egitim_sartlari": 500,
+            "ozel_sartlar": 500,
+        }
+        for key, max_len in limits.items():
+            v = parsed.get(key)
+            if v is None or str(v).strip().lower() in ("", "null", "none"):
+                out[key] = None
+            elif key == "meslek_adi":
+                out[key] = str(v).strip()[:max_len]
+            else:
+                out[key] = _clean_value(str(v), max_len=max_len)
+        if out.get("basvuru_tarihleri") and not _is_valid_date_text(out["basvuru_tarihleri"]):
+            out["basvuru_tarihleri"] = None
+        logger.info("Gemini Vision (memur) ile okundu: %s", out)
+        return out
+    except Exception as exc:
+        logger.warning("Gemini Vision (memur) fallback hatası: %s", exc)
+        return {}
+
+
+def parse_memur_fields_from_text(text: str) -> Dict[str, Optional[str]]:
+    """Regex fallback for native/OCR text of memur recruitment announcements."""
+    out: Dict[str, Optional[str]] = {
+        "meslek_adi": None,
+        "acik_is_sayisi": None,
+        "basvuru_tarihleri": None,
+        "kpss_bilgisi": None,
+        "egitim_sartlari": None,
+        "ozel_sartlar": None,
+    }
+    if not text:
+        return out
+
+    # Kadro unvanı
+    m_kadro = re.search(
+        r"(?:Kadro\s+Unvan[ıi]|Pozisyon\s*/\s*Unvan|Unvan[ıi])\s*[:;|.\-]+\s*([^\n]{2,120})",
+        text,
+        re.IGNORECASE,
+    )
+    if m_kadro:
+        out["meslek_adi"] = _clean_value(m_kadro.group(1), max_len=500)
+
+    # KPSS puan türü / taban puanı (e.g. P93, P3, P94 + 70)
+    m_kpss = re.search(r"\b(P(?:3|93|94))\b[^\d]{0,20}(\d{2,3})\b", text, re.IGNORECASE)
+    if m_kpss:
+        out["kpss_bilgisi"] = f"{m_kpss.group(1).upper()} / En az {m_kpss.group(2)} puan"
+
+    # Başvuru tarihleri
+    m_tarih = re.search(
+        r"(\d{1,2}[./]\d{1,2}[./]20\d{2}\s*[-–—]\s*\d{1,2}[./]\d{1,2}[./]20\d{2})",
+        text,
+    )
+    if m_tarih:
+        out["basvuru_tarihleri"] = _clean_value(m_tarih.group(1), max_len=120)
+
+    # Eğitim şartı
+    m_egitim = re.search(
+        r"([^\n]{0,120}(?:lisans|önlisans|ortaöğretim|lise)\s+program[^\n]{0,80})",
+        text,
+        re.IGNORECASE,
+    )
+    if m_egitim:
+        out["egitim_sartlari"] = _clean_value(m_egitim.group(1), max_len=500)
+
+    return out
+
+
+def extract_memur_details(pdf_path: Optional[str]) -> Dict[str, Optional[str]]:
+    """
+    Hybrid extractor for Kamu Memur Alım İlanları PDFs.
+    Priority: 1) Gemini Vision  2) Native PyMuPDF text  3) Local Tesseract OCR.
+    """
+    empty: Dict[str, Optional[str]] = {
+        "meslek_adi": None,
+        "acik_is_sayisi": None,
+        "basvuru_tarihleri": None,
+        "kpss_bilgisi": None,
+        "egitim_sartlari": None,
+        "ozel_sartlar": None,
+    }
+    if not pdf_path:
+        return empty
+
+    path = Path(pdf_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return empty
+
+    try:
+        import fitz  # pymupdf
+        import pytesseract
+        from PIL import Image
+
+        merged = empty.copy()
+        has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
+
+        with fitz.open(str(path)) as doc:
+            for page_idx, page in enumerate(doc[:5]):
+                # Priority 1: Gemini Vision
+                if has_gemini:
+                    logger.info("Gemini Vision (memur) ile okunuyor: %s (sayfa %d)", path.name, page_idx + 1)
+                    g_fields = _extract_memur_with_gemini_vision(page)
+                    for k, v in g_fields.items():
+                        if k == "kurum_adi":
+                            continue
+                        if v and not merged.get(k):
+                            merged[k] = v
+
+                # Priority 2: Native PDF text
+                if not all(merged.get(k) for k in ("meslek_adi", "basvuru_tarihleri", "kpss_bilgisi")):
+                    native_text = (page.get_text("text") or "").strip()
+                    if len(native_text) >= 40:
+                        n_fields = parse_memur_fields_from_text(native_text)
+                        for k, v in n_fields.items():
+                            if v and not merged.get(k):
+                                merged[k] = v
+
+                # Priority 3: Tesseract OCR fallback
+                if not merged.get("meslek_adi") and not merged.get("basvuru_tarihleri"):
+                    pix = page.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
+                    img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                    ocr_text = pytesseract.image_to_string(img, lang="tur", config="--oem 3 --psm 6")
+                    o_fields = parse_memur_fields_from_text(ocr_text)
+                    for k, v in o_fields.items():
+                        if v and not merged.get(k):
+                            merged[k] = v
+
+        logger.info(
+            "Memur PDF ayrıştırıldı (%s) | Kadro: %s | Sayı: %s | Tarih: %s | KPSS: %s",
+            path.name,
+            (merged["meslek_adi"] or "-").replace("\n", " | ")[:120],
+            merged["acik_is_sayisi"] or "-",
+            merged["basvuru_tarihleri"] or "-",
+            merged["kpss_bilgisi"] or "-",
+        )
+        return merged
+    except Exception as exc:
+        logger.warning("Memur PDF ayrıştırma hatası (%s): %s", path.name, exc)
         return empty

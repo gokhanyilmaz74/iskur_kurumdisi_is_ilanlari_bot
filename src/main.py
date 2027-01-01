@@ -19,8 +19,14 @@ from src.database import (
 )
 from src.bot_commands import TelegramCommandListener
 from src.notifier import TelegramNotifier
-from src.pdf_parser import extract_ilan_details
-from src.scraper import IskurScraper, WafBlockedError, polite_sleep
+from src.pdf_parser import extract_ilan_details, extract_memur_details
+from src.scraper import (
+    IskurScraper,
+    LISTING_URL,
+    MEMUR_LISTING_URL,
+    WafBlockedError,
+    polite_sleep,
+)
 
 load_dotenv()
 
@@ -45,13 +51,16 @@ def run_check_cycle() -> None:
 
     total_found = 0
     total_new = 0
+    total_duplicates = 0
     total_errors = 0
+    total_notify_failed = 0
     sent_count = 0
     force_resend = os.getenv("FORCE_RESEND", "false").strip().lower() in ("1", "true", "yes")
     if force_resend:
         logger.info("FORCE_RESEND=true aktif: mevcut kayıtlar da Telegram'a yeniden gönderilecek.")
 
     def _send_pending_notifications(limit: int = 200) -> int:
+        nonlocal total_notify_failed
         if not notifier.is_configured():
             return 0
         sent = 0
@@ -66,19 +75,26 @@ def run_check_cycle() -> None:
                         mark_telegram_sent(session, ilan.id)
                         session.commit()
                         sent += 1
+                    else:
+                        total_notify_failed += 1
         except Exception as notify_exc:
             nonlocal total_errors
             total_errors += 1
             logger.exception("Telegram bildirim kuyruğu işlenirken hata: %s", notify_exc)
         return sent
 
-    def _process_province(province_name: str, province_url: str) -> Tuple[int, int, int]:
+    def _process_province(
+        province_name: str, province_url: str, ilan_turu: str = "isci"
+    ) -> Tuple[int, int, int]:
         """Process a single province. Raises on province-level fetch/WAF errors."""
         found = 0
         new_count = 0
         errors = 0
 
-        items = scraper.parse_province_page(province_name, province_url)
+        if ilan_turu == "memur":
+            items = scraper.parse_memur_province_page(province_name, province_url)
+        else:
+            items = scraper.parse_province_page(province_name, province_url)
         found += len(items)
 
         for item in items:
@@ -87,6 +103,8 @@ def run_check_cycle() -> None:
                 with get_session() as session:
                     already_exists = ilan_exists(session, pdf_hash)
                     if already_exists and not force_resend:
+                        nonlocal total_duplicates
+                        total_duplicates += 1
                         continue
 
                 if already_exists and force_resend:
@@ -98,7 +116,6 @@ def run_check_cycle() -> None:
                             select(Ilan).where(Ilan.pdf_url_hash == pdf_hash).limit(1)
                         ).scalar_one_or_none()
                         if existing:
-                            # Retry PDF download if it previously failed (e.g. HTTP 503)
                             if not existing.dosya_yolu:
                                 try:
                                     polite_sleep(1.0, 2.0)
@@ -112,10 +129,18 @@ def run_check_cycle() -> None:
                                         dl_exc,
                                     )
                             if existing.dosya_yolu:
-                                details = extract_ilan_details(existing.dosya_yolu)
+                                details = (
+                                    extract_memur_details(existing.dosya_yolu)
+                                    if ilan_turu == "memur"
+                                    else extract_ilan_details(existing.dosya_yolu)
+                                )
                                 existing.meslek_adi = details.get("meslek_adi")
                                 existing.acik_is_sayisi = details.get("acik_is_sayisi")
                                 existing.basvuru_tarihleri = details.get("basvuru_tarihleri")
+                                if ilan_turu == "memur":
+                                    existing.kpss_bilgisi = details.get("kpss_bilgisi")
+                                    existing.egitim_sartlari = details.get("egitim_sartlari")
+                                    existing.ozel_sartlar = details.get("ozel_sartlar")
                                 session.flush()
                             if notifier.is_configured():
                                 if notifier.send_ilan(existing):
@@ -131,13 +156,16 @@ def run_check_cycle() -> None:
                     errors += 1
                     msg = f"PDF indirilemedi: {dl_exc}"
                     logger.error("%s (%s - %s)", msg, province_name, item["pdf_url"])
-                    log_error(msg, modul="scraper.download_pdf", il=province_name, url=item["pdf_url"])
+                    log_error(msg, modul=f"scraper.{ilan_turu}.download_pdf", il=province_name, url=item["pdf_url"])
 
                 item["dosya_yolu"] = dosya_yolu
 
-                # Extract Meslek Adı, Açık İş Sayısı, Başvuru Tarihleri from PDF (native text or Turkish OCR)
                 if dosya_yolu:
-                    details = extract_ilan_details(dosya_yolu)
+                    details = (
+                        extract_memur_details(dosya_yolu)
+                        if ilan_turu == "memur"
+                        else extract_ilan_details(dosya_yolu)
+                    )
                     item.update(details)
 
                 with get_session() as session:
@@ -145,7 +173,8 @@ def run_check_cycle() -> None:
                         create_ilan(session, item)
                         new_count += 1
                         logger.info(
-                            "Yeni ilan kaydedildi: il=%s kurum=%s",
+                            "Yeni [%s] ilan kaydedildi: il=%s kurum=%s",
+                            ilan_turu,
                             item["il"],
                             (item.get("kurum_adi") or "")[:60],
                         )
@@ -153,19 +182,26 @@ def run_check_cycle() -> None:
                 errors += 1
                 msg = f"İlan işlenirken hata: {item_exc}"
                 logger.exception("%s (%s)", msg, province_name)
-                log_error(msg, modul="main.item", il=province_name, url=item.get("pdf_url"))
+                log_error(msg, modul=f"main.{ilan_turu}.item", il=province_name, url=item.get("pdf_url"))
 
         return found, new_count, errors
 
-    failed_provinces: List[Tuple[str, str]] = []
+    def _scan_category(ilan_turu: str) -> None:
+        nonlocal total_found, total_new, total_errors, sent_count
+        listing_url = MEMUR_LISTING_URL if ilan_turu == "memur" else LISTING_URL
+        failed_provinces: List[Tuple[str, str]] = []
 
-    try:
         try:
-            provinces = scraper.fetch_province_links()
+            provinces = (
+                scraper.fetch_memur_province_links()
+                if ilan_turu == "memur"
+                else scraper.fetch_province_links()
+            )
         except Exception as exc:
-            msg = f"Ana sayfadan il listesi alınamadı: {exc}"
+            total_errors += 1
+            msg = f"[{ilan_turu}] Ana sayfadan il listesi alınamadı: {exc}"
             logger.exception(msg)
-            log_error(msg, modul="scraper.fetch_province_links", url="https://www.iskur.gov.tr/ilanlar/kurumdisi-kamu-isci-alim-ilanlari/")
+            log_error(msg, modul=f"scraper.{ilan_turu}.fetch_province_links", url=listing_url)
             return
 
         # Pass 1: Scan all active provinces; skip failed ones to retry later
@@ -173,7 +209,7 @@ def run_check_cycle() -> None:
             try:
                 if idx > 1:
                     polite_sleep(2.0, 5.0)
-                f_cnt, n_cnt, e_cnt = _process_province(province_name, province_url)
+                f_cnt, n_cnt, e_cnt = _process_province(province_name, province_url, ilan_turu=ilan_turu)
                 total_found += f_cnt
                 total_new += n_cnt
                 total_errors += e_cnt
@@ -182,21 +218,22 @@ def run_check_cycle() -> None:
             except WafBlockedError as waf_exc:
                 total_errors += 1
                 failed_provinces.append((province_name, province_url))
-                msg = f"{waf_exc} — Sıradaki ile geçiliyor, döngü sonunda tekrar denenecek."
+                msg = f"[{ilan_turu}] {waf_exc} — Sıradaki ile geçiliyor, döngü sonunda tekrar denenecek."
                 logger.warning(msg)
-                log_error(msg, seviye="WARNING", modul="scraper.waf", il=province_name, url=province_url)
+                log_error(msg, seviye="WARNING", modul=f"scraper.{ilan_turu}.waf", il=province_name, url=province_url)
             except Exception as prov_exc:
                 total_errors += 1
                 failed_provinces.append((province_name, province_url))
-                msg = f"İl taranırken hata: {prov_exc}"
+                msg = f"[{ilan_turu}] İl taranırken hata: {prov_exc}"
                 logger.exception("%s (%s - %s)", msg, province_name, province_url)
-                log_error(msg, modul="scraper.province", il=province_name, url=province_url)
+                log_error(msg, modul=f"scraper.{ilan_turu}.province", il=province_name, url=province_url)
 
         # Pass 2: Retry any failed provinces after a short cooldown
         if failed_provinces:
             cooldown = 30
             logger.info(
-                "Hata alınan %d il %d sn beklendikten sonra tekrar denenecek: %s",
+                "[%s] Hata alınan %d il %d sn beklendikten sonra tekrar denenecek: %s",
+                ilan_turu,
                 len(failed_provinces),
                 cooldown,
                 ", ".join(p[0] for p in failed_provinces),
@@ -206,18 +243,24 @@ def run_check_cycle() -> None:
                 try:
                     if idx > 1:
                         polite_sleep(3.0, 6.0)
-                    f_cnt, n_cnt, e_cnt = _process_province(province_name, province_url)
+                    f_cnt, n_cnt, e_cnt = _process_province(province_name, province_url, ilan_turu=ilan_turu)
                     total_found += f_cnt
                     total_new += n_cnt
                     total_errors += e_cnt
-                    logger.info("Tekrar deneme başarılı: %s (%d ilan)", province_name, f_cnt)
+                    logger.info("[%s] Tekrar deneme başarılı: %s (%d ilan)", ilan_turu, province_name, f_cnt)
                     if n_cnt > 0:
                         sent_count += _send_pending_notifications()
                 except Exception as retry_exc:
                     total_errors += 1
-                    msg = f"Tekrar denemede de hata: {retry_exc}"
+                    msg = f"[{ilan_turu}] Tekrar denemede de hata: {retry_exc}"
                     logger.error("%s (%s - %s)", msg, province_name, province_url)
-                    log_error(msg, modul="scraper.province_retry", il=province_name, url=province_url)
+                    log_error(msg, modul=f"scraper.{ilan_turu}.province_retry", il=province_name, url=province_url)
+
+    try:
+        # 1) İşçi ilanları
+        _scan_category("isci")
+        # 2) Memur ilanları (bağımsız — işçi hatası memuru, memur hatası işçiyi durdurmaz)
+        _scan_category("memur")
     finally:
         scraper.close()
 
@@ -240,11 +283,13 @@ def run_check_cycle() -> None:
 
     elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
     logger.info(
-        "=== Döngü Tamamlandı | Süre: %.1f sn | Bulunan: %d | Yeni: %d | Gönderilen: %d | Hata: %d ===",
+        "=== Döngü Tamamlandı | Süre: %.1f sn | Bulunan: %d | Yeni: %d | Mükerrer: %d | Gönderilen: %d | Başarısız Bildirim: %d | Hata: %d ===",
         elapsed,
         total_found,
         total_new,
+        total_duplicates,
         sent_count,
+        total_notify_failed,
         total_errors,
     )
 
