@@ -46,6 +46,9 @@
 
 ## Kurulum ve Çalıştırma
 ```bash
+git clone https://github.com/gokhanyilmaz74/iskur_kurumdisi_is_ilanlari_bot.git
+cd iskur_kurumdisi_is_ilanlari_bot
+
 cp .env.example .env
 # .env içindeki TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY ve POSTGRES_* alanlarını doldurun.
 
